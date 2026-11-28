@@ -1,0 +1,6 @@
+{
+  "name": "VisualLearn",
+  "description": "Don't Just Read It. See It. Understand It. An AI-powered visual learning platform that transforms any educational question into interactive animated explanations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
