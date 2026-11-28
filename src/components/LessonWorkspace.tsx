@@ -14,11 +14,18 @@ import {
   RotateCcw,
   Send,
   SlidersHorizontal,
+  Square,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { LEARNING_LEVELS, getLearningLevelMeta } from '../constants/learningLevels.ts';
 import { AnimationCanvas } from '../engine/AnimationCanvas.tsx';
+import {
+  createWavBlob,
+  synthesizeLocalSpeech,
+  type LocalSpeechProgress,
+  type SpeechWordTiming,
+} from '../services/localSpeech.ts';
 import type {
   FollowUpMessage,
   LearningLevel,
@@ -36,75 +43,21 @@ interface LessonWorkspaceProps {
   onLessonUpdate?: (updated: LessonPlan) => void;
 }
 
-interface NeuralVoiceOption {
+interface KokoroVoiceOption {
   id: string;
-  voiceName: string;
   label: string;
-  description: string;
 }
 
-interface DeviceAfricanVoice {
-  voiceURI: string;
-  name: string;
-  lang: string;
-  regionLabel: string;
-}
-
-const AFRICAN_LOCALE_LABELS: Record<string, string> = {
-  'en-mw': 'Malawian English',
-  'en-ng': 'Nigerian English',
-  'en-za': 'Southern African English',
-  'en-ke': 'Kenyan / East African English',
-  'en-tz': 'Tanzanian / East African English',
-  'en-ug': 'Ugandan / East African English',
-  'en-gh': 'Ghanaian English',
-  'en-zm': 'Zambian English',
-  'en-zw': 'Zimbabwean English',
-  'en-bw': 'Botswana English',
-  'en-na': 'Namibian English',
-  'en-rw': 'Rwandan English',
-};
-
-const AFRICAN_LOCALE_PRIORITY = [
-  'en-mw',
-  'en-ng',
-  'en-za',
-  'en-ke',
-  'en-gh',
-  'en-tz',
-  'en-ug',
-  'en-zm',
-  'en-zw',
-  'en-bw',
-  'en-na',
-  'en-rw',
-];
-
-const DEFAULT_NEURAL_VOICES: NeuralVoiceOption[] = [
-  {
-    id: 'gemini-kore-african-educator',
-    voiceName: 'Kore',
-    label: 'Warm Educator (Female · Neural Voice Design)',
-    description: 'Warm, expressive African English classroom educator cadence with natural pacing.',
-  },
-  {
-    id: 'gemini-charon-african-educator',
-    voiceName: 'Charon',
-    label: 'Calm Mentor (Male · Neural Voice Design)',
-    description: 'Composed, reassuring African English mentor tone with clear articulation.',
-  },
-  {
-    id: 'gemini-zephyr-african-storyteller',
-    voiceName: 'Zephyr',
-    label: 'Expressive Storyteller (Neural Voice Design)',
-    description: 'Lively, curious storytelling cadence ideal for Beginner narratives and analogies.',
-  },
-  {
-    id: 'gemini-puck-african-guide',
-    voiceName: 'Puck',
-    label: 'Energetic Guide (Neural Voice Design)',
-    description: 'Upbeat, encouraging educator voice with clear conversational flow.',
-  },
+const KOKORO_VOICES: KokoroVoiceOption[] = [
+  { id: 'af_bella', label: 'Bella · American English · Female' },
+  { id: 'af_heart', label: 'Heart · American English · Female' },
+  { id: 'af_sarah', label: 'Sarah · American English · Female' },
+  { id: 'am_michael', label: 'Michael · American English · Male' },
+  { id: 'am_fenrir', label: 'Fenrir · American English · Male' },
+  { id: 'bf_emma', label: 'Emma · British English · Female' },
+  { id: 'bf_isabella', label: 'Isabella · British English · Female' },
+  { id: 'bm_george', label: 'George · British English · Male' },
+  { id: 'bm_lewis', label: 'Lewis · British English · Male' },
 ];
 
 function getDefaultParamsForScene(scene: VisualScene): Record<string, number> {
@@ -142,14 +95,9 @@ function resolveSceneContent(scene: VisualScene, level: LearningLevel) {
   };
 }
 
-function base64ToWavUrl(base64: string): string {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: 'audio/wav' });
-  return URL.createObjectURL(blob);
+interface CachedSpeech {
+  url: string;
+  wordTimings: SpeechWordTiming[];
 }
 
 export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
@@ -167,7 +115,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [progress, setProgress] = useState(0); // 0..1 within current scene
-  const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [playbackSpeed, setPlaybackSpeed] = useState(0.9);
   const [paramOverrides, setParamOverrides] = useState<Record<string, Record<string, number>>>({});
   const [selectedRegion, setSelectedRegion] = useState<{
     id: string;
@@ -179,29 +127,34 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const aiLevelCacheRef = useRef<Map<string, LessonPlan>>(new Map());
 
   // Voiceover & Subtitles state
-  const speechSupported =
-    typeof window !== 'undefined' &&
-    'speechSynthesis' in window &&
-    typeof SpeechSynthesisUtterance !== 'undefined';
-
   const [isMuted, setIsMuted] = useState(false);
   const [showSubtitles, setShowSubtitles] = useState(true);
+  const [autoPlayNarration, setAutoPlayNarration] = useState(true);
   const [isAudioLoading, setIsAudioLoading] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
-  const [neuralVoices, setNeuralVoices] = useState<NeuralVoiceOption[]>(DEFAULT_NEURAL_VOICES);
-  const [africanOsVoices, setAfricanOsVoices] = useState<DeviceAfricanVoice[]>([]);
-  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(DEFAULT_NEURAL_VOICES[0].id);
+  const [modelDownloadProgress, setModelDownloadProgress] = useState<LocalSpeechProgress | null>(
+    null
+  );
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(KOKORO_VOICES[0].id);
   const [audioProgressRatio, setAudioProgressRatio] = useState<number | null>(null);
-  const [spokenCharIndex, setSpokenCharIndex] = useState<number | null>(null);
+  const [spokenWordRange, setSpokenWordRange] = useState<{ start: number; end: number } | null>(
+    null
+  );
 
   // Sync refs to prevent overlapping playback & hold scene transition until audio completes
-  const speechPhaseRef = useRef<'idle' | 'loading' | 'speaking' | 'done'>('idle');
+  const speechPhaseRef = useRef<'idle' | 'loading' | 'speaking' | 'paused' | 'done'>('idle');
   const utteranceTokenRef = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const blobCacheRef = useRef<Map<string, string>>(new Map());
-  const pendingFetchesRef = useRef<Map<string, Promise<string>>>(new Map());
+  const speechCacheRef = useRef<Map<string, CachedSpeech>>(new Map());
+  const activeSpeechKeyRef = useRef<string | null>(null);
+  const manuallyStoppedSpeechKeyRef = useRef<string | null>(null);
+  const manualSpeechActiveRef = useRef(false);
+  const speechBackendFailureRef = useRef(false);
+  const isPlayingRef = useRef(isPlaying);
+  const playbackSpeedRef = useRef(playbackSpeed);
+  isPlayingRef.current = isPlaying;
+  playbackSpeedRef.current = playbackSpeed;
 
   // Follow-up Q&A state
   const [followUpInput, setFollowUpInput] = useState('');
@@ -227,77 +180,9 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     [resolvedScene.narration]
   );
 
-  // Fetch neural voice profiles from backend
-  useEffect(() => {
-    let active = true;
-    fetch('/api/tts/voices')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!active || !data?.voices?.length) return;
-        setNeuralVoices(data.voices);
-      })
-      .catch(() => {
-        // Keep DEFAULT_NEURAL_VOICES gracefully
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Scan browser speechSynthesis strictly for genuine African English voices (never fabricated)
-  useEffect(() => {
-    if (!speechSupported) return;
-    const scanAfricanVoices = () => {
-      const all = window.speechSynthesis.getVoices();
-      const matched: DeviceAfricanVoice[] = [];
-      for (const v of all) {
-        const lang = v.lang.toLowerCase();
-        const regionLabel = AFRICAN_LOCALE_LABELS[lang];
-        const isAfricanByLocale = Boolean(regionLabel);
-        const isAfricanByName =
-          /\b(malawi|nigeria|south africa|kenya|ghana|tanzania|uganda|zambia|zimbabwe|african)\b/i.test(
-            v.name
-          ) && lang.startsWith('en');
-        if (isAfricanByLocale || isAfricanByName) {
-          matched.push({
-            voiceURI: v.voiceURI,
-            name: v.name,
-            lang: v.lang,
-            regionLabel: regionLabel || 'African English',
-          });
-        }
-      }
-      matched.sort((a, b) => {
-        const pa = AFRICAN_LOCALE_PRIORITY.indexOf(a.lang.toLowerCase());
-        const pb = AFRICAN_LOCALE_PRIORITY.indexOf(b.lang.toLowerCase());
-        return (pa === -1 ? 99 : pa) - (pb === -1 ? 99 : pb);
-      });
-      setAfricanOsVoices(matched);
-    };
-    scanAfricanVoices();
-    window.speechSynthesis.addEventListener('voiceschanged', scanAfricanVoices);
-    return () => {
-      window.speechSynthesis.removeEventListener('voiceschanged', scanAfricanVoices);
-    };
-  }, [speechSupported]);
-
-  // Revoke all blob URLs cleanly when workspace unmounts
-  useEffect(() => {
-    const cache = blobCacheRef.current;
-    return () => {
-      for (const url of cache.values()) {
-        URL.revokeObjectURL(url);
-      }
-      cache.clear();
-    };
-  }, []);
-
   const cancelSpeech = useCallback(() => {
     utteranceTokenRef.current += 1;
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-    }
+    manualSpeechActiveRef.current = false;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.onended = null;
@@ -306,133 +191,95 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
       audioRef.current.src = '';
       audioRef.current = null;
     }
-    if (speechSupported) {
-      window.speechSynthesis.cancel();
-    }
+    activeSpeechKeyRef.current = null;
     setIsAudioLoading(false);
     setIsSpeaking(false);
+    setModelDownloadProgress(null);
     setAudioProgressRatio(null);
-    setSpokenCharIndex(null);
+    setSpokenWordRange(null);
     speechPhaseRef.current = 'idle';
-  }, [speechSupported]);
+  }, []);
 
-  const countryRef = useRef<string | undefined>(undefined);
-  countryRef.current = lesson.learnerContext?.country;
+  const playPreparedAudio = useCallback(
+    async (prepared: CachedSpeech, key: string, token: number, restart: boolean) => {
+      if (token !== utteranceTokenRef.current) return;
 
-  const fetchOrGetNeuralWavUrl = useCallback(
-    async (
-      text: string,
-      voiceId: string,
-      level: LearningLevel,
-      signal?: AbortSignal
-    ): Promise<string> => {
-      const country = countryRef.current ?? '';
-      const cacheKey = `${voiceId}:${level}:${country}:${text}`;
-      const cachedUrl = blobCacheRef.current.get(cacheKey);
-      if (cachedUrl) return cachedUrl;
+      let audio = audioRef.current;
+      if (!audio || activeSpeechKeyRef.current !== key) {
+        audio?.pause();
+        audio = new Audio(prepared.url);
+        audio.preload = 'auto';
+        audioRef.current = audio;
+        activeSpeechKeyRef.current = key;
+      }
 
-      const existingPromise = pendingFetchesRef.current.get(cacheKey);
-      if (existingPromise) return existingPromise;
-
-      const reqPromise = (async () => {
-        const res = await fetch('/api/tts/speak', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, voiceId, learningLevel: level, country }),
-          signal,
-        });
-        const data = await res.json();
-        if (!res.ok || !data?.audioBase64) {
-          throw new Error(data?.error || 'Neural voiceover unavailable.');
+      if (restart) audio.currentTime = 0;
+      audio.playbackRate = playbackSpeedRef.current;
+      audio.ontimeupdate = () => {
+        if (utteranceTokenRef.current !== token) return;
+        if (audio.duration > 0 && Number.isFinite(audio.duration)) {
+          setAudioProgressRatio(audio.currentTime / audio.duration);
         }
-        const url = base64ToWavUrl(data.audioBase64);
-        blobCacheRef.current.set(cacheKey, url);
-        return url;
-      })();
+        let currentWord: SpeechWordTiming | null = null;
+        for (const word of prepared.wordTimings) {
+          if (audio.currentTime < word.start) break;
+          currentWord = word;
+        }
+        setSpokenWordRange(
+          currentWord ? { start: currentWord.charStart, end: currentWord.charEnd } : null
+        );
+      };
+      audio.onended = () => {
+        if (utteranceTokenRef.current !== token) return;
+        setIsSpeaking(false);
+        setIsAudioLoading(false);
+        setAudioProgressRatio(null);
+        setSpokenWordRange(null);
+        manualSpeechActiveRef.current = false;
+        speechPhaseRef.current = 'done';
+      };
+      audio.onerror = () => {
+        if (utteranceTokenRef.current !== token) return;
+        setIsSpeaking(false);
+        setIsAudioLoading(false);
+        setAudioProgressRatio(null);
+        setSpokenWordRange(null);
+        manualSpeechActiveRef.current = false;
+        speechPhaseRef.current = 'done';
+        setSpeechNotice('Audio playback failed. Check this browser’s audio settings and try again.');
+      };
 
-      pendingFetchesRef.current.set(cacheKey, reqPromise);
+      speechPhaseRef.current = 'speaking';
+      setIsAudioLoading(false);
+      setIsSpeaking(true);
       try {
-        return await reqPromise;
-      } finally {
-        pendingFetchesRef.current.delete(cacheKey);
+        await audio.play();
+      } catch (error: unknown) {
+        if (token !== utteranceTokenRef.current) return;
+        setIsSpeaking(false);
+        setIsAudioLoading(false);
+        manualSpeechActiveRef.current = false;
+        speechPhaseRef.current = 'done';
+        setSpeechNotice(
+          error instanceof DOMException && error.name === 'NotAllowedError'
+            ? 'Your browser blocked audio autoplay. Press Replay Voiceover to start it.'
+            : 'Audio playback could not start. Check this browser’s audio settings and try again.'
+        );
       }
     },
     []
-  );
-
-  const speakWithBrowserFallback = useCallback(
-    (text: string, speed: number, token: number, preferredOsVoiceURI?: string, notice?: string) => {
-      if (!speechSupported) {
-        speechPhaseRef.current = 'done';
-        setIsSpeaking(false);
-        setSpeechNotice('Audio voiceover is unavailable here. Subtitles remain active.');
-        return;
-      }
-
-      try {
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.rate = Math.max(0.75, Math.min(1.5, speed));
-        utterance.pitch = 1.02;
-
-        const osVoices = window.speechSynthesis.getVoices();
-        const match = preferredOsVoiceURI
-          ? osVoices.find((v) => v.voiceURI === preferredOsVoiceURI)
-          : osVoices.find((v) => /^en-(gb|us)/i.test(v.lang) && /natural|neural|google/i.test(v.name)) ??
-            osVoices.find((v) => /^en-(gb|us)/i.test(v.lang)) ??
-            osVoices.find((v) => v.lang.toLowerCase().startsWith('en'));
-
-        if (match) utterance.voice = match;
-
-        speechPhaseRef.current = 'speaking';
-        setIsAudioLoading(false);
-        setIsSpeaking(true);
-        setSpeechNotice(notice ?? null);
-        setSpokenCharIndex(0);
-
-        utterance.onboundary = (ev) => {
-          if (utteranceTokenRef.current !== token) return;
-          if (typeof ev.charIndex === 'number') {
-            setSpokenCharIndex(ev.charIndex);
-          }
-        };
-
-        utterance.onend = () => {
-          if (utteranceTokenRef.current !== token) return;
-          setIsSpeaking(false);
-          setSpokenCharIndex(null);
-          speechPhaseRef.current = 'done';
-        };
-
-        utterance.onerror = (ev) => {
-          if (utteranceTokenRef.current !== token) return;
-          setIsSpeaking(false);
-          setSpokenCharIndex(null);
-          speechPhaseRef.current = 'done';
-          if (ev.error === 'not-allowed') {
-            setSpeechNotice('Click Replay Voiceover to allow audio narration in this browser.');
-          }
-        };
-
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        speechPhaseRef.current = 'done';
-        setIsAudioLoading(false);
-        setIsSpeaking(false);
-        setSpeechNotice('Audio playback could not start. Showing synchronized subtitles.');
-      }
-    },
-    [speechSupported]
   );
 
   const speakCurrentScene = useCallback(
     async (
       sceneToSpeak: VisualScene,
       level: LearningLevel,
-      speed: number,
       voiceId: string,
-      nextSceneToPrefetch?: VisualScene
+      manual = false
     ) => {
       cancelSpeech();
+      manualSpeechActiveRef.current = manual;
+      if (manual) speechBackendFailureRef.current = false;
       const token = utteranceTokenRef.current;
       const content = resolveSceneContent(sceneToSpeak, level);
       const text = content.narration.trim();
@@ -442,91 +289,77 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
         return;
       }
 
-      // If user explicitly picked a genuine African OS voice
-      if (voiceId.startsWith('os:')) {
-        const uri = voiceId.slice(3);
-        speakWithBrowserFallback(text, speed, token, uri);
-        return;
-      }
-
-      // Primary path: Gemini Neural Educator TTS
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
+      const key = `${voiceId}:${text}`;
+      activeSpeechKeyRef.current = key;
       speechPhaseRef.current = 'loading';
       setIsAudioLoading(true);
       setSpeechNotice(null);
+      setModelDownloadProgress(null);
 
       try {
-        const wavUrl = await fetchOrGetNeuralWavUrl(text, voiceId, level, controller.signal);
-        if (utteranceTokenRef.current !== token) return;
-
-        const audio = new Audio(wavUrl);
-        audio.playbackRate = Math.max(0.75, Math.min(1.5, speed));
-        audioRef.current = audio;
-
-        audio.ontimeupdate = () => {
+        let prepared = speechCacheRef.current.get(key);
+        if (!prepared) {
+          const generated = await synthesizeLocalSpeech(text, voiceId, setModelDownloadProgress);
           if (utteranceTokenRef.current !== token) return;
-          if (audio.duration > 0 && Number.isFinite(audio.duration)) {
-            setAudioProgressRatio(audio.currentTime / audio.duration);
-          }
-        };
 
-        audio.onended = () => {
-          if (utteranceTokenRef.current !== token) return;
-          setIsSpeaking(false);
-          setIsAudioLoading(false);
-          setAudioProgressRatio(null);
-          speechPhaseRef.current = 'done';
-        };
-
-        audio.onerror = () => {
-          if (utteranceTokenRef.current !== token) return;
-          setIsSpeaking(false);
-          setIsAudioLoading(false);
-          setAudioProgressRatio(null);
-          speechPhaseRef.current = 'done';
-          setSpeechNotice('Audio playback encountered an issue. Subtitles remain active.');
-        };
-
-        speechPhaseRef.current = 'speaking';
-        setIsAudioLoading(false);
-        setIsSpeaking(true);
-        await audio.play();
-
-        // Quietly warm up next scene's neural voiceover in the background
-        if (nextSceneToPrefetch && utteranceTokenRef.current === token) {
-          const nextContent = resolveSceneContent(nextSceneToPrefetch, level);
-          if (nextContent.narration.trim()) {
-            fetchOrGetNeuralWavUrl(nextContent.narration.trim(), voiceId, level).catch(() => {
-              // Non-blocking prefetch
-            });
+          speechBackendFailureRef.current = false;
+          prepared = {
+            url: URL.createObjectURL(createWavBlob(generated.audio)),
+            wordTimings: generated.wordTimings,
+          };
+          speechCacheRef.current.set(key, prepared);
+          while (speechCacheRef.current.size > 6) {
+            const oldestKey = speechCacheRef.current.keys().next().value;
+            if (!oldestKey) break;
+            const oldest = speechCacheRef.current.get(oldestKey);
+            speechCacheRef.current.delete(oldestKey);
+            if (oldest) URL.revokeObjectURL(oldest.url);
           }
         }
-      } catch (err: unknown) {
         if (utteranceTokenRef.current !== token) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
 
-        // Browser autoplay blocked before user gesture
-        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        if (!isPlayingRef.current && !manualSpeechActiveRef.current) {
+          speechPhaseRef.current = 'paused';
           setIsAudioLoading(false);
-          setIsSpeaking(false);
-          speechPhaseRef.current = 'done';
-          setSpeechNotice('Click Replay Voiceover to start neural audio narration.');
           return;
         }
 
-        // Graceful fallback to browser speechSynthesis when neural TTS endpoint is offline/unavailable
-        speakWithBrowserFallback(
-          text,
-          speed,
-          token,
-          undefined,
-          'Neural voiceover unavailable right now; using device speech fallback.'
-        );
+        await playPreparedAudio(prepared, key, token, true);
+      } catch (err: unknown) {
+        if (utteranceTokenRef.current !== token) return;
+        setIsAudioLoading(false);
+        setIsSpeaking(false);
+        setAudioProgressRatio(null);
+        setSpokenWordRange(null);
+        manualSpeechActiveRef.current = false;
+        speechPhaseRef.current = 'done';
+        speechBackendFailureRef.current = true;
+        const detail = err instanceof Error ? err.message : String(err);
+        console.error('Local Kokoro narration failed:', err);
+        if (/module web worker/i.test(detail)) {
+          setSpeechNotice(
+            'The browser could not start Kokoro’s local speech worker. Try a current browser with module Web Worker support and check that downloads from jsDelivr and Hugging Face are allowed.'
+          );
+        } else {
+          setSpeechNotice(
+            `Could not load or run the free Kokoro speech model. Check your internet connection and device memory, then try again. (${detail.slice(0, 180)})`
+          );
+        }
       }
     },
-    [cancelSpeech, fetchOrGetNeuralWavUrl, speakWithBrowserFallback]
+    [cancelSpeech, playPreparedAudio]
   );
+
+  useEffect(() => {
+    const cache = speechCacheRef.current;
+    return () => {
+      cancelSpeech();
+      for (const speech of cache.values()) {
+        URL.revokeObjectURL(speech.url);
+      }
+      cache.clear();
+    };
+  }, [cancelSpeech]);
 
   // Reset workspace state when opening a genuinely different lesson topic
   const lessonResetKey = `${lesson.id}::${lesson.question}`;
@@ -550,6 +383,8 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
       setSelectedRegion(null);
     }
     setSpeechNotice(null);
+    manuallyStoppedSpeechKeyRef.current = null;
+    speechBackendFailureRef.current = false;
     cancelSpeech();
   }, [lessonResetKey, lesson.source, cancelSpeech]);
 
@@ -565,39 +400,87 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     setSelectedRegion(null);
   }, [sceneIndex]);
 
-  // Trigger scene voiceover automatically when scene, level, voice, or play state changes
+  // Keep the narration transport aligned with scene and animation playback.
   useEffect(() => {
-    if (!isPlaying || isMuted) {
+    if (isMuted) {
       cancelSpeech();
       speechPhaseRef.current = 'done';
       return;
     }
-    const nextScene = lesson.scenes[sceneIndex + 1];
-    speakCurrentScene(currentScene, activeLevel, playbackSpeed, selectedVoiceId, nextScene);
+    const text = resolveSceneContent(currentScene, activeLevel).narration.trim();
+    const key = `${selectedVoiceId}:${text}`;
 
-    return () => {
+    if (!isPlaying) {
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+        setIsSpeaking(false);
+        speechPhaseRef.current = 'paused';
+      }
+      return;
+    }
+
+    if (manuallyStoppedSpeechKeyRef.current === key) {
+      speechPhaseRef.current = 'done';
+      return;
+    }
+    if (speechBackendFailureRef.current && !manualSpeechActiveRef.current) {
+      speechPhaseRef.current = 'done';
+      return;
+    }
+    if (
+      !autoPlayNarration &&
+      !(manualSpeechActiveRef.current && activeSpeechKeyRef.current === key)
+    ) {
       cancelSpeech();
-    };
-    // Intentionally excludes playbackSpeed so changing speed updates playbackRate seamlessly
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      manualSpeechActiveRef.current = false;
+      speechPhaseRef.current = 'done';
+      return;
+    }
+    if (
+      (speechPhaseRef.current === 'loading' || speechPhaseRef.current === 'speaking') &&
+      activeSpeechKeyRef.current === key
+    ) {
+      return;
+    }
+    if (speechPhaseRef.current === 'paused' && activeSpeechKeyRef.current === key) {
+      const cached = speechCacheRef.current.get(key);
+      if (audioRef.current) {
+        const prepared = cached ?? {
+          url: audioRef.current.src,
+          wordTimings: [],
+        };
+        void playPreparedAudio(prepared, key, utteranceTokenRef.current, false);
+      } else if (cached) {
+        void playPreparedAudio(cached, key, utteranceTokenRef.current, false);
+      } else if (
+        autoPlayNarration ||
+        (manualSpeechActiveRef.current && activeSpeechKeyRef.current === key)
+      ) {
+        manualSpeechActiveRef.current = false;
+        void speakCurrentScene(currentScene, activeLevel, selectedVoiceId);
+      }
+      return;
+    }
+
+    if (speechPhaseRef.current === 'done' && activeSpeechKeyRef.current === key) return;
+    if (speechPhaseRef.current === 'loading' && activeSpeechKeyRef.current === key) return;
+    manualSpeechActiveRef.current = false;
+    void speakCurrentScene(currentScene, activeLevel, selectedVoiceId);
   }, [
     lesson.id,
     sceneIndex,
     activeLevel,
     isPlaying,
     isMuted,
+    autoPlayNarration,
     selectedVoiceId,
     currentScene,
     speakCurrentScene,
     cancelSpeech,
+    playPreparedAudio,
   ]);
 
-  // Cleanup speech on unmount
-  useEffect(() => {
-    return () => cancelSpeech();
-  }, [cancelSpeech]);
-
-  // Synchronized scene progression loop: waits for neural/fallback voiceover before advancing
+  // Hold each scene at its end until local narration has finished.
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -729,41 +612,36 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     setProgress(0);
     setIsPlaying(true);
     if (!isMuted) {
-      speakCurrentScene(
-        currentScene,
-        activeLevel,
-        playbackSpeed,
-        selectedVoiceId,
-        lesson.scenes[sceneIndex + 1]
-      );
+      manuallyStoppedSpeechKeyRef.current = null;
+      void speakCurrentScene(currentScene, activeLevel, selectedVoiceId, true);
     }
   };
 
   const handleReplayVoiceover = () => {
+    manuallyStoppedSpeechKeyRef.current = null;
     if (isMuted) {
       setIsMuted(false);
     }
-    speakCurrentScene(
-      currentScene,
-      activeLevel,
-      playbackSpeed,
-      selectedVoiceId,
-      lesson.scenes[sceneIndex + 1]
-    );
+    void speakCurrentScene(currentScene, activeLevel, selectedVoiceId, true);
+  };
+
+  const handleStopNarration = () => {
+    const text = resolveSceneContent(currentScene, activeLevel).narration.trim();
+    manuallyStoppedSpeechKeyRef.current = `${selectedVoiceId}:${text}`;
+    manualSpeechActiveRef.current = false;
+    cancelSpeech();
+    speechPhaseRef.current = 'done';
   };
 
   const handleRestartLesson = () => {
+    manuallyStoppedSpeechKeyRef.current = null;
+    speechBackendFailureRef.current = false;
     setSceneIndex(0);
     setProgress(0);
     setIsPlaying(true);
-    if (!isMuted && sceneIndex === 0) {
-      speakCurrentScene(
-        lesson.scenes[0],
-        activeLevel,
-        playbackSpeed,
-        selectedVoiceId,
-        lesson.scenes[1]
-      );
+    if (!isMuted && sceneIndex === 0 && autoPlayNarration) {
+      manuallyStoppedSpeechKeyRef.current = null;
+      void speakCurrentScene(lesson.scenes[0], activeLevel, selectedVoiceId);
     }
   };
 
@@ -783,35 +661,47 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     }
   };
 
-  // Determine active subtitle sentence synced to neural audio timeline, browser charIndex, or canvas progress
-  const activeSubtitleText = useMemo(() => {
-    if (subtitleSegments.length === 0) return resolvedScene.shortExplanation;
+  // Prefer Kokoro word timings, then audio position, and finally animation progress.
+  const activeSubtitleSegment = useMemo(() => {
+    if (subtitleSegments.length === 0) return null;
+    if (spokenWordRange && isSpeaking) {
+      const found = subtitleSegments.find(
+        (segment) =>
+          spokenWordRange.start >= segment.start && spokenWordRange.start <= segment.end + 2
+      );
+      if (found) return found;
+    }
     if (audioProgressRatio !== null && isSpeaking) {
-      const idx = Math.min(
+      const index = Math.min(
         subtitleSegments.length - 1,
         Math.floor(audioProgressRatio * subtitleSegments.length)
       );
-      return subtitleSegments[idx]?.text ?? resolvedScene.shortExplanation;
+      return subtitleSegments[index] ?? null;
     }
-    if (spokenCharIndex !== null && isSpeaking) {
-      const found = subtitleSegments.find(
-        (seg) => spokenCharIndex >= seg.start && spokenCharIndex <= seg.end + 2
-      );
-      if (found) return found.text;
-    }
-    const idx = Math.min(
+    const index = Math.min(
       subtitleSegments.length - 1,
       Math.floor(progress * subtitleSegments.length)
     );
-    return subtitleSegments[idx]?.text ?? resolvedScene.shortExplanation;
+    return subtitleSegments[index] ?? null;
   }, [
     subtitleSegments,
     audioProgressRatio,
-    spokenCharIndex,
+    spokenWordRange,
     isSpeaking,
     progress,
-    resolvedScene.shortExplanation,
   ]);
+  const activeSubtitleText = activeSubtitleSegment?.text ?? resolvedScene.shortExplanation;
+  const highlightedSubtitleWord =
+    isSpeaking &&
+    spokenWordRange &&
+    activeSubtitleSegment &&
+    spokenWordRange.start >= activeSubtitleSegment.start &&
+    spokenWordRange.end <= activeSubtitleSegment.end
+      ? {
+          start: spokenWordRange.start - activeSubtitleSegment.start,
+          end: spokenWordRange.end - activeSubtitleSegment.start,
+        }
+      : null;
 
   const sendFollowUp = async (questionText: string) => {
     const trimmed = questionText.trim();
@@ -1008,11 +898,14 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 </span>
                 {!isMuted && isAudioLoading && (
                   <span className="text-xs text-slate-500 inline-flex items-center gap-1">
-                    · <Loader2 className="w-3 h-3 animate-spin" /> Preparing voiceover...
+                    · <Loader2 className="w-3 h-3 animate-spin" />
+                    {modelDownloadProgress?.lengthComputable && modelDownloadProgress.total > 0
+                      ? `Loading Kokoro ${Math.min(100, Math.round((modelDownloadProgress.loaded / modelDownloadProgress.total) * 100))}%`
+                      : 'Preparing local AI voiceover...'}
                   </span>
                 )}
                 {!isMuted && isSpeaking && (
-                  <span className="text-xs text-slate-500">· Educator Voice Speaking</span>
+                  <span className="text-xs text-slate-500">· Kokoro voice speaking</span>
                 )}
               </div>
               {hasDiagramHints && (
@@ -1043,7 +936,20 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
             {showSubtitles && (
               <div className="bg-slate-950/92 border-t border-slate-800/80 px-4 py-3 text-center">
                 <p className="text-xs sm:text-sm font-medium text-slate-100 leading-relaxed max-w-3xl mx-auto">
-                  {activeSubtitleText}
+                  {highlightedSubtitleWord ? (
+                    <>
+                      {activeSubtitleText.slice(0, highlightedSubtitleWord.start)}
+                      <span className="rounded bg-amber-300/25 text-amber-100">
+                        {activeSubtitleText.slice(
+                          highlightedSubtitleWord.start,
+                          highlightedSubtitleWord.end
+                        )}
+                      </span>
+                      {activeSubtitleText.slice(highlightedSubtitleWord.end)}
+                    </>
+                  ) : (
+                    activeSubtitleText
+                  )}
                 </p>
               </div>
             )}
@@ -1152,6 +1058,16 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
 
                 <button
                   type="button"
+                  onClick={handleStopNarration}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  aria-label="Stop narration"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Stop Narration</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleRestartLesson}
                   className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                 >
@@ -1189,7 +1105,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 </button>
 
                 <div className="flex items-center bg-slate-100 p-1 rounded-lg">
-                  {[0.75, 1, 1.25, 1.5].map((spd) => (
+                  {[0.75, 0.9, 1, 1.25, 1.5].map((spd) => (
                     <button
                       key={spd}
                       type="button"
@@ -1207,7 +1123,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
               </div>
             </div>
 
-            {/* Voiceover Toolbar (Replay Voiceover + African Educator Voice Selection) */}
+            {/* Local Kokoro voice controls */}
             <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -1219,11 +1135,11 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                   Replay Voiceover
                 </button>
                 {speechNotice && (
-                  <span className="text-xs text-amber-700">{speechNotice}</span>
+                  <span className="text-xs text-rose-700" role="status">{speechNotice}</span>
                 )}
               </div>
 
-              <div className="flex flex-col sm:items-end gap-1">
+              <div className="flex flex-col sm:items-end gap-2">
                 <div className="flex items-center gap-2">
                   <label htmlFor="voice-select" className="text-xs text-slate-500 whitespace-nowrap">
                     Voice
@@ -1234,31 +1150,30 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                     onChange={(e) => setSelectedVoiceId(e.target.value)}
                     className="max-w-[270px] truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-700 focus:outline-none"
                   >
-                    <optgroup label="Neural African Educator Voices (Gemini 3.8)">
-                      {neuralVoices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
+                    <optgroup label="Kokoro · on-device AI">
+                      {KOKORO_VOICES.map((voice) => (
+                        <option key={voice.id} value={voice.id}>
+                          {voice.label}
                         </option>
                       ))}
                     </optgroup>
-                    {africanOsVoices.length > 0 && (
-                      <optgroup label="Device African English Voices">
-                        {africanOsVoices.map((v) => (
-                          <option key={v.voiceURI} value={`os:${v.voiceURI}`}>
-                            {v.regionLabel} — {v.name} ({v.lang})
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
                   </select>
                 </div>
-                <span className="text-[11px] text-slate-400">
-                  {africanOsVoices.length > 0
-                    ? `${africanOsVoices.length} native African English device voice${africanOsVoices.length > 1 ? 's' : ''} detected.`
-                    : 'Neural voices use Gemini educator voice design (no native African English OS voices detected on this device).'}
-                </span>
+                <label className="flex items-center gap-2 text-[11px] text-slate-500 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoPlayNarration}
+                    onChange={(event) => setAutoPlayNarration(event.target.checked)}
+                    className="accent-indigo-700"
+                  />
+                  Auto-play narration
+                </label>
               </div>
             </div>
+            <p className="text-[11px] text-slate-400">
+              Kokoro runs in this browser without a speech API key. Available voices are American
+              and British English; this model does not include a Malawian voice.
+            </p>
 
             {/* Scene Progression Selector Strip */}
             <div className="pt-2 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-4 gap-2">
