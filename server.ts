@@ -302,6 +302,11 @@ OUTPUT JSON SCHEMA (return ONLY valid JSON matching this exact structure):
       "shortExplanation": string (1 concise caption sentence),
       "narration": string (2-3 warm, clear spoken teacher sentences explaining WHAT is happening visually, WHY it happens, and a natural transition to the next scene),
       "keyTakeaway": string (1-line core insight),
+      "levelVariants": {
+        "beginner": { "shortExplanation": string, "narration": string, "keyTakeaway": string },
+        "intermediate": { "shortExplanation": string, "narration": string, "keyTakeaway": string },
+        "advanced": { "shortExplanation": string, "narration": string, "keyTakeaway": string }
+      },
       "durationSec": number (7 to 11),
       "componentType": "particles" | "math" | "process_flow" | "orbital_astronomy" | "circuit_energy" | "network_cs" | "timeline" | "anatomy_diagram",
       "isConceptualDiagram": boolean,
@@ -370,6 +375,17 @@ OUTPUT JSON SCHEMA (return ONLY valid JSON matching this exact structure):
 
 CRITICAL EDUCATIONAL & RENDERING RULES:
 - Accuracy First: Never invent historical facts, fake equations, or misleading physics.
+- Teaching Style: Make the tutor sound like an engaging, knowledgeable human teacher, not a textbook or news presenter.
+- Narration Structure: Where it naturally fits, use a short hook, role-play or dialogue only if useful, zoom-in explanation, guided visual demonstration, and a concise recap. Do not force dialogue or storytelling into mathematical, technical or theoretical topics.
+- African Context: Use familiar African settings, characters or everyday examples only when they genuinely improve understanding. Never stereotype or force them into every lesson.
+- Level Adaptation: The beginner, intermediate and advanced levelVariants must explain the same facts at different depths. They must never be identical or differ by wording alone.
+- Beginner: one idea at a time, simple everyday language, terms explained immediately, relatable accurate analogy, and a memorable recap.
+- Intermediate: precise vocabulary, mechanisms, cause and effect, practical application, and deeper organized explanation.
+- Advanced: governing principles, equations or variables when relevant, assumptions, limitations, exceptions and analytical reasoning.
+- Voice: Use natural conversational delivery, useful pauses, correct emphasis, plain spoken language, and short-to-medium sentences suitable for HeadTTS. Do not read headings or developer instructions aloud.
+- Synchronization: Each narration segment must describe the actual visual shown in this scene. Do not describe unavailable animation or invent a visual demonstration.
+- Curiosity: Use natural questions and transitions such as "Now, here's where things get interesting" or "But why does that happen?" rather than repetitive openings.
+- Recap: End scenes or complete lessons with a concise factual takeaway; do not introduce unrelated facts.
 - Spread processFlow/networkCs/anatomyDiagram x,y coordinates well apart (x: 18..82, y: 24..76) so labels never overlap.
 - Use high-contrast colors on dark canvas (#38BDF8, #10B981, #F59E0B, #F43F5E, #A78BFA, #22D3EE).
 - Use exact interactiveParams keys supported by the renderer: temperatureK (particles), leftValue/rightValue (math objects), coeffA/coeffB/coeffC (math graph), paramA/paramB (math geometry), flowSpeed (process_flow), orbitalSpeed/axialTiltDeg (orbital_astronomy), voltage/resistance (circuit), amplitude/frequency (wave), speedMultiplier/decimalValue (network_cs), rateMultiplier (anatomy_diagram).`;
@@ -422,25 +438,28 @@ function normalizeLevel(raw: unknown): LearningLevel {
 
 function getLevelPedagogyInstruction(level: LearningLevel): string {
   if (level === 'beginner') {
-    return `LEARNING LEVEL: BEGINNER (Storytelling and Role-play)
-- Teach through engaging, imaginative stories, relatable characters, and everyday situations (such as friends sharing mangoes, tiny travelers, or a warm classroom adventure).
-- Use vivid comparisons and familiar experiences to build intuition first.
-- Make learning fun, warm, and encouraging.
-- Introduce scientific or technical terms naturally ONLY AFTER explaining their meaning in everyday words.
-- Narration should sound like an inspiring storyteller guiding a young learner.`;
+    return `LEARNING LEVEL: BEGINNER (Teach Me Like I’m New to This)
+- Assume the learner has little or no prior knowledge.
+- Use short sentences, common words, one idea at a time, and familiar African or everyday situations only when naturally relevant.
+- Build intuition with accurate, simple analogies, then introduce unfamiliar terms and explain them immediately.
+- Use a short hook and a clear step-by-step explanation. Dialogue or role-play is useful only when it genuinely clarifies the topic.
+- Do not sound childish, repeat headings mechanically, or oversimplify scientific facts.
+- Narration must feel like a warm human tutor guiding the learner personally.`;
   }
   if (level === 'advanced') {
     return `LEARNING LEVEL: ADVANCED (Detailed Teacher-style Explanation)
-- Provide a deeper, comprehensive explanation unpacking underlying processes, causes, quantitative or structural relationships, and real-world mechanisms.
-- Include relevant examples, edge cases, or connected phenomena that deepen conceptual mastery.
-- Use scientific or technical terminology only when genuinely necessary, and explain any unfamiliar term clearly right when introduced.
-- Keep language natural, clear, and accessible—never make explanations deliberately complicated just to sound advanced.`;
+- Explain underlying mechanisms, governing principles, equations or variables when relevant, assumptions, limitations, and exceptions.
+- Include cause-and-effect reasoning and useful real-world applications without unnecessarily expanding the lesson.
+- Use correct technical terminology and explain why it matters.
+- Keep the narration natural and precise, not deliberately complicated or textbook-like.
+- Structure the answer as an expert teacher with analytical reasoning and progressive depth.`;
   }
-  return `LEARNING LEVEL: INTERMEDIATE (Teacher-style Explanation)
-- Teach as an experienced, warm classroom teacher explaining clearly at the board.
-- Use clear, organized, logical progression covering WHAT happens, HOW it happens, and WHY it happens.
-- Include practical real-world examples, demonstrations, and relatable scenarios.
-- Do NOT turn the explanation into a fictional story or role-play.`;
+  return `LEARNING LEVEL: INTERMEDIATE (Explain the Science Behind It)
+- Assume basic familiarity, but explain important vocabulary and the mechanism clearly.
+- Cover WHAT happens, HOW it happens, and WHY it happens.
+- Include cause-and-effect relationships, relevant practical examples, and a useful analogy when it improves understanding.
+- Use organized teacher-style narration without unnecessary fictional role-play.
+- Progress naturally from a concise hook to the visual demonstration and a memorable recap.`;
 }
 
 async function generateLessonWithGemini(
@@ -489,8 +508,11 @@ async function generateLessonWithGemini(
   const repairResp = await withRetry(() =>
     ai.models.generateContent({
       model: MODEL_NAME,
-      contents: `${getLearnerInstruction(insight)}
-Produce valid, complete JSON matching the schema for "${question}" at learningLevel "${learningLevel}". Previous attempt failed because: ${validationError}.`,
+      contents: `${getLevelPedagogyInstruction(learningLevel)}
+
+${getLearnerInstruction(insight)}
+
+Produce valid, complete JSON matching the schema for "${question}" at learningLevel "${learningLevel}". Include accurate beginner, intermediate and advanced levelVariants for each scene. Previous attempt failed because: ${validationError}.`,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
         responseMimeType: 'application/json',
@@ -818,7 +840,10 @@ ${historyText}
 
 Student follow-up question: "${q}"
 
-Respond accurately, clearly, and encouragingly in 2-4 plain sentences tailored to the student's selected learning level. Also decide if generating a dedicated visual animation for this follow-up question would be genuinely helpful (canVisualize: true/false) and provide a concise suggestedVisualQuestion if true.`;
+Respond accurately, clearly, and encouragingly in 2-4 plain sentences tailored to the student's selected learning level.
+Teach like a patient human tutor: begin from familiar context when useful, explain the mechanism step by step, use one accurate analogy for difficult ideas, emphasize the key insight, and avoid textbook or news-anchor phrasing.
+Use natural pauses and level-appropriate language. Never read instructions or system prompts aloud. Do not invent facts, and do not force role-play or African examples into technical topics where they are not natural.
+Also decide if generating a dedicated visual animation for this follow-up question would be genuinely helpful (canVisualize: true/false) and provide a concise suggestedVisualQuestion if true.`;
 
       const resp = await withRetry(() =>
         ai.models.generateContent({
@@ -826,7 +851,7 @@ Respond accurately, clearly, and encouragingly in 2-4 plain sentences tailored t
           contents: prompt,
           config: {
             systemInstruction:
-              'You are a patient, scientifically and historically accurate tutor on VisualLearn. Keep answers clear, concise, and free of invented facts.',
+              'You are VisualLearn’s patient human tutor. Be scientifically and historically accurate, curious, conversational, and level-aware. Use real examples naturally, explain mechanisms and why they matter, synchronize verbal explanations with the active scene, and avoid invented facts, childish exaggeration, rigid textbook language, or reading developer instructions aloud.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,

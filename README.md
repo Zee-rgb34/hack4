@@ -33,6 +33,8 @@ Invoke-RestMethod http://localhost:3000/api/speech/status
 
 In the lesson workspace, use **Replay Voiceover** to generate/play the current scene. Play, pause/resume, stop, replay, volume, speed, voice selection, word highlighting, and subtitles are provided. If server narration is unavailable, the UI explicitly reports that it is using the lower-quality voice built into the browser; this fallback can be paused/resumed and stopped through the same controls.
 
+Generated lessons use level-aware teaching prompts for Beginner, Intermediate and Advanced learners. Narrations are structured as concise conversational lessons, with local examples where appropriate, guided visual explanations, natural transitions and recaps. Beginner explanations prioritize foundational understanding; intermediate lessons explain mechanisms and cause and effect; advanced lessons include deeper principles, equations or limitations where relevant. Follow-up answers use the same selected learning level.
+
 Run checks and a production build:
 ```powershell
 npm run lint

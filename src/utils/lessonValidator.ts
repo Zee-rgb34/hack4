@@ -395,7 +395,31 @@ export function validateAndNormalizeLesson(
     }
 
     if (rs.levelVariants && typeof rs.levelVariants === 'object') {
-      scene.levelVariants = rs.levelVariants as VisualScene['levelVariants'];
+      const rawVariants = rs.levelVariants as Record<string, unknown>;
+      const variantLevels = ['beginner', 'intermediate', 'advanced'] as const;
+      scene.levelVariants = {};
+      for (const level of variantLevels) {
+        const rawVariant =
+          rawVariants[level] && typeof rawVariants[level] === 'object'
+            ? (rawVariants[level] as Record<string, unknown>)
+            : null;
+        const fallbackNarration = scene.narration;
+        scene.levelVariants[level] = {
+          shortExplanation: asNonEmptyString(
+            rawVariant?.shortExplanation,
+            scene.shortExplanation
+          ),
+          narration: asNonEmptyString(rawVariant?.narration, fallbackNarration),
+          keyTakeaway: asNonEmptyString(rawVariant?.keyTakeaway, scene.keyTakeaway),
+        };
+      }
+
+      const distinctNarrations = new Set(
+        variantLevels.map((level) => scene.levelVariants?.[level]?.narration.trim())
+      );
+      if (distinctNarrations.size < 2) {
+        scene.levelVariants = undefined;
+      }
     }
     scenes.push(scene);
   }
