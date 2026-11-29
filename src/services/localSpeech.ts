@@ -12,156 +12,261 @@ export interface LocalSpeechProgress {
 }
 
 export interface GeneratedLocalSpeech {
-  audio: AudioBuffer;
+  audio: Blob;
   wordTimings: SpeechWordTiming[];
 }
 
-interface HeadTTSMessage {
-  type: 'audio' | 'error';
-  data?: {
-    audio?: AudioBuffer;
-    error?: string;
-    words?: string[];
-    wtimes?: number[];
-    wdurations?: number[];
-  };
+export type LocalSpeechErrorKind =
+  | 'browser-compatibility'
+  | 'server-unavailable'
+  | 'voice-loading'
+  | 'model-loading'
+  | 'timeout'
+  | 'invalid-response'
+  | 'synthesis';
+
+export class LocalSpeechError extends Error {
+  constructor(
+    readonly kind: LocalSpeechErrorKind,
+    message: string,
+    detail?: string
+  ) {
+    super(detail ? `${message} (${detail})` : message);
+    this.name = 'LocalSpeechError';
+  }
 }
 
-interface HeadTTSClient {
-  isConnected: boolean;
-  settings: {
-    audioCtx: AudioContext;
-  };
-  connect(
-    settings: null,
-    onprogress?: (event: ProgressEvent) => void,
-    onerror?: (error: Error) => void
-  ): Promise<void>;
-  synthesize(
-    input: {
-      input: string;
-      voice: string;
-      language: 'en-us';
-      speed: number;
-      audioEncoding: 'wav';
-    },
-    onmessage: null,
-    onerror: (error: Error) => void
-  ): Promise<HeadTTSMessage[]>;
+interface HeadTTSSegment {
+  audio: string;
+  words: string[];
+  wtimes: number[];
+  wdurations: number[];
 }
 
-const HEADTTS_VERSION = '1.4.0';
-const TRANSFORMERS_VERSION = '4.3.2';
-const SENTENCE_PAUSE_SECONDS = 0.18;
+interface HeadTTSResponse {
+  engine?: string;
+  segments?: HeadTTSSegment[];
+  code?: string;
+  error?: string;
+}
 
-let clientPromise: Promise<HeadTTSClient> | null = null;
-let synthesisQueue: Promise<void> = Promise.resolve();
+interface WavSegment {
+  data: Uint8Array;
+  channels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+}
+
+const REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+const RETRY_DELAY_MS = 750;
+const PAUSE_BETWEEN_SEGMENTS_SECONDS = 0.18;
 const inFlightSynthesis = new Map<string, Promise<GeneratedLocalSpeech>>();
 
-function getHeadTTS(onProgress?: (progress: LocalSpeechProgress | null) => void) {
-  if (!clientPromise) {
-    const connection = (async () => {
-      const { HeadTTS } = await import('@met4citizen/headtts');
-      const client: HeadTTSClient = new HeadTTS({
-        endpoints: ['webgpu', 'wasm'],
-        model: 'onnx-community/Kokoro-82M-v1.0-ONNX-timestamped',
-        dtypeWebgpu: 'q8',
-        dtypeWasm: 'q4',
-        languages: ['en-us'],
-        voices: [],
-        workerModule: `https://cdn.jsdelivr.net/npm/@met4citizen/headtts@${HEADTTS_VERSION}/modules/worker-tts.mjs`,
-        transformersModule: `https://cdn.jsdelivr.net/npm/@huggingface/transformers@${TRANSFORMERS_VERSION}/dist/transformers.min.js`,
-        dictionaryURL: `https://cdn.jsdelivr.net/npm/@met4citizen/headtts@${HEADTTS_VERSION}/dictionaries/`,
-        voiceURL:
-          'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/main/voices',
-        defaultVoice: 'af_bella',
-        defaultLanguage: 'en-us',
-        defaultSpeed: 1,
-        defaultAudioEncoding: 'wav',
-      });
-
-      let connectionError: Error | null = null;
-      await client.connect(
-        null,
-        (event) => {
-          onProgress?.({
-            loaded: event.loaded,
-            total: event.total,
-            lengthComputable: event.lengthComputable,
-          });
-        },
-        (error) => {
-          connectionError = error;
-        }
-      );
-      if (!client.isConnected) {
-        throw connectionError ?? new Error('HeadTTS could not connect to a speech backend.');
-      }
-      return client;
-    })();
-
-    clientPromise = connection.catch((error: unknown) => {
-      clientPromise = null;
-      throw error;
-    });
-  }
-  return clientPromise;
+function getErrorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-function normalizeWord(word: string) {
+function errorFromResponse(response: HeadTTSResponse, status: number): LocalSpeechError {
+  const message = response.error || `HeadTTS returned HTTP ${status}.`;
+  if (response.code === 'VOICE_DOWNLOAD_FAILED' || response.code === 'VOICE_CACHE_FAILED') {
+    return new LocalSpeechError('voice-loading', 'The selected HeadTTS voice could not be loaded.', message);
+  }
+  if (response.code === 'HEADTTS_VOICE_FAILED') {
+    return new LocalSpeechError('voice-loading', 'The selected HeadTTS voice could not be loaded.', message);
+  }
+  if (response.code === 'HEADTTS_MODEL_LOADING') {
+    return new LocalSpeechError(
+      'model-loading',
+      'The HeadTTS model could not be loaded. Check Hugging Face access and the inference-server logs.',
+      message
+    );
+  }
+  if (response.code === 'HEADTTS_TIMEOUT') {
+    return new LocalSpeechError('timeout', 'HeadTTS took too long to generate this narration.', message);
+  }
+  if (response.code === 'HEADTTS_INVALID_RESPONSE') {
+    return new LocalSpeechError('invalid-response', 'HeadTTS returned an invalid response.', message);
+  }
+  if (
+    response.code === 'HEADTTS_UNAVAILABLE' ||
+    response.code === 'HEADTTS_BUSY' ||
+    response.code === 'SPEECH_RATE_LIMIT'
+  ) {
+    return new LocalSpeechError('server-unavailable', 'The HeadTTS server is unavailable.', message);
+  }
+  return new LocalSpeechError('synthesis', 'HeadTTS could not synthesize this narration.', message);
+}
+
+async function requestNarration(text: string, voice: string): Promise<HeadTTSResponse> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch('/api/speech/synthesize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice }),
+        signal: controller.signal,
+      });
+      let payload: HeadTTSResponse;
+      try {
+        payload = (await response.json()) as HeadTTSResponse;
+      } catch (error) {
+        throw new LocalSpeechError(
+          'invalid-response',
+          'The narration server returned unreadable data.',
+          getErrorDetail(error)
+        );
+      }
+      if (!response.ok || payload.error) {
+        throw errorFromResponse(payload, response.status);
+      }
+      return payload;
+    } catch (error) {
+      if (error instanceof LocalSpeechError) throw error;
+      if (attempt === 0 && error instanceof TypeError) {
+        await new Promise((resolve) => window.setTimeout(resolve, RETRY_DELAY_MS));
+        continue;
+      }
+      if (controller.signal.aborted) {
+        throw new LocalSpeechError(
+          'timeout',
+          'The narration request timed out. Check that the HeadTTS service is running and try again.',
+          getErrorDetail(error)
+        );
+      }
+      throw new LocalSpeechError(
+        'server-unavailable',
+        'Could not reach the HeadTTS narration server.',
+        getErrorDetail(error)
+      );
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+  throw new LocalSpeechError('server-unavailable', 'Could not reach the HeadTTS narration server.');
+}
+
+function decodeWav(base64Audio: string): WavSegment {
+  let binary: string;
+  try {
+    binary = atob(base64Audio);
+  } catch (error) {
+    throw new LocalSpeechError(
+      'invalid-response',
+      'HeadTTS returned audio that could not be decoded.',
+      getErrorDetail(error)
+    );
+  }
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  if (
+    bytes.length < 44 ||
+    view.getUint32(0, false) !== 0x52494646 ||
+    view.getUint32(8, false) !== 0x57415645
+  ) {
+    throw new LocalSpeechError('invalid-response', 'HeadTTS returned an invalid WAV audio file.');
+  }
+
+  let channels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let audioData: Uint8Array | null = null;
+  for (let offset = 12; offset + 8 <= bytes.length; ) {
+    const chunkSize = view.getUint32(offset + 4, true);
+    const chunkStart = offset + 8;
+    const chunkEnd = chunkStart + chunkSize;
+    if (chunkEnd > bytes.length) break;
+    const chunkId = view.getUint32(offset, false);
+    if (chunkId === 0x666d7420 && chunkSize >= 16) {
+      if (view.getUint16(chunkStart, true) !== 1) {
+        throw new LocalSpeechError('invalid-response', 'HeadTTS returned unsupported WAV audio.');
+      }
+      channels = view.getUint16(chunkStart + 2, true);
+      sampleRate = view.getUint32(chunkStart + 4, true);
+      bitsPerSample = view.getUint16(chunkStart + 14, true);
+    } else if (chunkId === 0x64617461) {
+      audioData = bytes.slice(chunkStart, chunkEnd);
+    }
+    offset = chunkEnd + (chunkSize % 2);
+  }
+
+  if (!audioData || channels < 1 || sampleRate < 1 || bitsPerSample !== 16) {
+    throw new LocalSpeechError(
+      'invalid-response',
+      'HeadTTS returned WAV audio in an unsupported format.'
+    );
+  }
+  return { data: audioData, channels, sampleRate, bitsPerSample };
+}
+
+function normalizeWord(word: string): string {
   return word.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
 
-function combineAudio(
-  messages: HeadTTSMessage[],
-  text: string,
-  audioContext: AudioContext
-): GeneratedLocalSpeech {
-  const chunks = messages.flatMap((message) => {
-    if (message.type === 'error') {
-      throw new Error(message.data?.error || 'Kokoro could not synthesize this narration.');
-    }
-    return message.type === 'audio' && message.data?.audio ? [message.data] : [];
-  });
-
-  if (chunks.length === 0) {
-    throw new Error('Kokoro returned no audio for this narration.');
+function combineWavSegments(segments: HeadTTSSegment[], text: string): GeneratedLocalSpeech {
+  if (segments.length === 0) {
+    throw new LocalSpeechError('invalid-response', 'HeadTTS returned no audio for this narration.');
   }
 
-  const firstAudio = chunks[0].audio!;
-  const sampleRate = firstAudio.sampleRate;
-  const channelCount = firstAudio.numberOfChannels;
-  const pauseFrames = Math.round(sampleRate * SENTENCE_PAUSE_SECONDS);
-
+  const decoded = segments.map((segment) => decodeWav(segment.audio));
+  const first = decoded[0];
   if (
-    chunks.some(
-      (chunk) =>
-        chunk.audio!.sampleRate !== sampleRate || chunk.audio!.numberOfChannels !== channelCount
+    decoded.some(
+      (segment) =>
+        segment.channels !== first.channels ||
+        segment.sampleRate !== first.sampleRate ||
+        segment.bitsPerSample !== first.bitsPerSample
     )
   ) {
-    throw new Error('Kokoro returned incompatible audio segments.');
+    throw new LocalSpeechError(
+      'invalid-response',
+      'HeadTTS returned audio segments in incompatible formats.'
+    );
   }
 
-  const frameCount =
-    chunks.reduce((total, chunk) => total + chunk.audio!.length, 0) +
-    pauseFrames * Math.max(0, chunks.length - 1);
-  const combinedAudio = audioContext.createBuffer(channelCount, frameCount, sampleRate);
+  const blockAlign = first.channels * (first.bitsPerSample / 8);
+  const silenceLength =
+    segments.length > 1
+      ? Math.round(first.sampleRate * PAUSE_BETWEEN_SEGMENTS_SECONDS) * blockAlign
+      : 0;
+  const audioDataLength =
+    decoded.reduce((total, segment) => total + segment.data.length, 0) +
+    silenceLength * (segments.length - 1);
+  const output = new ArrayBuffer(44 + audioDataLength);
+  const view = new DataView(output);
+  const writeString = (offset: number, value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      view.setUint8(offset + index, value.charCodeAt(index));
+    }
+  };
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + audioDataLength, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, first.channels, true);
+  view.setUint32(24, first.sampleRate, true);
+  view.setUint32(28, first.sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, first.bitsPerSample, true);
+  writeString(36, 'data');
+  view.setUint32(40, audioDataLength, true);
+
   const narrationTokens = [...text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)];
   const wordTimings: SpeechWordTiming[] = [];
   let tokenCursor = 0;
-  let frameOffset = 0;
+  let outputOffset = 44;
+  let timeOffset = 0;
 
-  for (const chunk of chunks) {
-    const audio = chunk.audio!;
-    for (let channel = 0; channel < channelCount; channel += 1) {
-      combinedAudio
-        .getChannelData(channel)
-        .set(audio.getChannelData(channel), frameOffset);
-    }
+  for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    const segment = segments[segmentIndex];
+    const audio = decoded[segmentIndex];
+    new Uint8Array(output, outputOffset, audio.data.length).set(audio.data);
 
-    const words = chunk.words ?? [];
-    for (let index = 0; index < words.length; index += 1) {
-      const targetWord = normalizeWord(words[index]);
+    for (let index = 0; index < segment.words.length; index += 1) {
+      const targetWord = normalizeWord(segment.words[index]);
       if (!targetWord) continue;
 
       let matchedToken = -1;
@@ -174,24 +279,30 @@ function combineAudio(
       if (matchedToken === -1) continue;
 
       const token = narrationTokens[matchedToken];
-      const startMs = chunk.wtimes?.[index];
-      const durationMs = chunk.wdurations?.[index];
+      const startMs = segment.wtimes[index];
+      const durationMs = segment.wdurations[index];
       if (typeof startMs === 'number' && typeof durationMs === 'number') {
-        const segmentOffset = frameOffset / sampleRate;
         wordTimings.push({
           charStart: token.index,
           charEnd: token.index + token[0].length,
-          start: segmentOffset + startMs / 1000,
-          end: segmentOffset + (startMs + durationMs) / 1000,
+          start: timeOffset + startMs / 1000,
+          end: timeOffset + (startMs + durationMs) / 1000,
         });
       }
       tokenCursor = matchedToken + 1;
     }
 
-    frameOffset += audio.length + pauseFrames;
+    outputOffset += audio.data.length + (segmentIndex < segments.length - 1 ? silenceLength : 0);
+    timeOffset += audio.data.length / (first.sampleRate * blockAlign);
+    if (segmentIndex < segments.length - 1) {
+      timeOffset += PAUSE_BETWEEN_SEGMENTS_SECONDS;
+    }
   }
 
-  return { audio: combinedAudio, wordTimings };
+  return {
+    audio: new Blob([output], { type: 'audio/wav' }),
+    wordTimings,
+  };
 }
 
 export function synthesizeLocalSpeech(
@@ -203,31 +314,16 @@ export function synthesizeLocalSpeech(
   const existing = inFlightSynthesis.get(key);
   if (existing) return existing;
 
-  const task = synthesisQueue.then(async () => {
-    const client = await getHeadTTS(onProgress);
-    onProgress?.(null);
-    const messages = await new Promise<HeadTTSMessage[]>((resolve, reject) => {
-      void client
-        .synthesize(
-          {
-            input: text,
-            voice,
-            language: 'en-us',
-            speed: 1,
-            audioEncoding: 'wav',
-          },
-          null,
-          reject
-        )
-        .then(resolve, reject);
-    });
-    return combineAudio(messages, text, client.settings.audioCtx);
+  onProgress?.(null);
+  const task = requestNarration(text, voice).then((response) => {
+    if (!Array.isArray(response.segments)) {
+      throw new LocalSpeechError(
+        'invalid-response',
+        'The narration server did not return generated audio.'
+      );
+    }
+    return combineWavSegments(response.segments, text);
   });
-
-  synthesisQueue = task.then(
-    () => undefined,
-    () => undefined
-  );
   inFlightSynthesis.set(key, task);
   void task.then(
     () => {
@@ -238,47 +334,4 @@ export function synthesizeLocalSpeech(
     }
   );
   return task;
-}
-
-export function createWavBlob(audio: AudioBuffer): Blob {
-  const channelCount = audio.numberOfChannels;
-  const bytesPerSample = 2;
-  const blockAlign = channelCount * bytesPerSample;
-  const dataLength = audio.length * blockAlign;
-  const buffer = new ArrayBuffer(44 + dataLength);
-  const view = new DataView(buffer);
-
-  const writeString = (offset: number, value: string) => {
-    for (let index = 0; index < value.length; index += 1) {
-      view.setUint8(offset + index, value.charCodeAt(index));
-    }
-  };
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + dataLength, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, channelCount, true);
-  view.setUint32(24, audio.sampleRate, true);
-  view.setUint32(28, audio.sampleRate * blockAlign, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bytesPerSample * 8, true);
-  writeString(36, 'data');
-  view.setUint32(40, dataLength, true);
-
-  const channels = Array.from({ length: channelCount }, (_, index) =>
-    audio.getChannelData(index)
-  );
-  let offset = 44;
-  for (let frame = 0; frame < audio.length; frame += 1) {
-    for (let channel = 0; channel < channelCount; channel += 1) {
-      const sample = Math.max(-1, Math.min(1, channels[channel][frame]));
-      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
-      offset += bytesPerSample;
-    }
-  }
-
-  return new Blob([buffer], { type: 'audio/wav' });
 }

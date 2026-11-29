@@ -19,11 +19,11 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { LEARNING_LEVELS, getLearningLevelMeta } from '../constants/learningLevels.ts';
+import { DEFAULT_HEADTTS_VOICE, HEADTTS_VOICES } from '../constants/headttsVoices.ts';
 import { AnimationCanvas } from '../engine/AnimationCanvas.tsx';
 import {
-  createWavBlob,
+  LocalSpeechError,
   synthesizeLocalSpeech,
-  type LocalSpeechProgress,
   type SpeechWordTiming,
 } from '../services/localSpeech.ts';
 import type {
@@ -42,23 +42,6 @@ interface LessonWorkspaceProps {
   onVisualizeQuestion: (question: string, subjectHint?: string) => void;
   onLessonUpdate?: (updated: LessonPlan) => void;
 }
-
-interface KokoroVoiceOption {
-  id: string;
-  label: string;
-}
-
-const KOKORO_VOICES: KokoroVoiceOption[] = [
-  { id: 'af_bella', label: 'Bella · American English · Female' },
-  { id: 'af_heart', label: 'Heart · American English · Female' },
-  { id: 'af_sarah', label: 'Sarah · American English · Female' },
-  { id: 'am_michael', label: 'Michael · American English · Male' },
-  { id: 'am_fenrir', label: 'Fenrir · American English · Male' },
-  { id: 'bf_emma', label: 'Emma · British English · Female' },
-  { id: 'bf_isabella', label: 'Isabella · British English · Female' },
-  { id: 'bm_george', label: 'George · British English · Male' },
-  { id: 'bm_lewis', label: 'Lewis · British English · Male' },
-];
 
 function getDefaultParamsForScene(scene: VisualScene): Record<string, number> {
   const defaults: Record<string, number> = {};
@@ -116,6 +99,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const [isPlaying, setIsPlaying] = useState(true);
   const [progress, setProgress] = useState(0); // 0..1 within current scene
   const [playbackSpeed, setPlaybackSpeed] = useState(0.9);
+  const [audioVolume, setAudioVolume] = useState(1);
   const [paramOverrides, setParamOverrides] = useState<Record<string, Record<string, number>>>({});
   const [selectedRegion, setSelectedRegion] = useState<{
     id: string;
@@ -133,10 +117,8 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const [isAudioLoading, setIsAudioLoading] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
-  const [modelDownloadProgress, setModelDownloadProgress] = useState<LocalSpeechProgress | null>(
-    null
-  );
-  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(KOKORO_VOICES[0].id);
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(DEFAULT_HEADTTS_VOICE);
+  const [speechBackend, setSpeechBackend] = useState<'headtts' | 'browser' | null>(null);
   const [audioProgressRatio, setAudioProgressRatio] = useState<number | null>(null);
   const [spokenWordRange, setSpokenWordRange] = useState<{ start: number; end: number } | null>(
     null
@@ -146,6 +128,8 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const speechPhaseRef = useRef<'idle' | 'loading' | 'speaking' | 'paused' | 'done'>('idle');
   const utteranceTokenRef = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const browserUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const browserSpeechActiveRef = useRef(false);
   const speechCacheRef = useRef<Map<string, CachedSpeech>>(new Map());
   const activeSpeechKeyRef = useRef<string | null>(null);
   const manuallyStoppedSpeechKeyRef = useRef<string | null>(null);
@@ -153,8 +137,10 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const speechBackendFailureRef = useRef(false);
   const isPlayingRef = useRef(isPlaying);
   const playbackSpeedRef = useRef(playbackSpeed);
+  const audioVolumeRef = useRef(audioVolume);
   isPlayingRef.current = isPlaying;
   playbackSpeedRef.current = playbackSpeed;
+  audioVolumeRef.current = audioVolume;
 
   // Follow-up Q&A state
   const [followUpInput, setFollowUpInput] = useState('');
@@ -183,6 +169,9 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const cancelSpeech = useCallback(() => {
     utteranceTokenRef.current += 1;
     manualSpeechActiveRef.current = false;
+    window.speechSynthesis?.cancel();
+    browserUtteranceRef.current = null;
+    browserSpeechActiveRef.current = false;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.onended = null;
@@ -194,9 +183,9 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     activeSpeechKeyRef.current = null;
     setIsAudioLoading(false);
     setIsSpeaking(false);
-    setModelDownloadProgress(null);
     setAudioProgressRatio(null);
     setSpokenWordRange(null);
+    setSpeechBackend(null);
     speechPhaseRef.current = 'idle';
   }, []);
 
@@ -215,6 +204,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
 
       if (restart) audio.currentTime = 0;
       audio.playbackRate = playbackSpeedRef.current;
+      audio.volume = audioVolumeRef.current;
       audio.ontimeupdate = () => {
         if (utteranceTokenRef.current !== token) return;
         if (audio.duration > 0 && Number.isFinite(audio.duration)) {
@@ -270,6 +260,58 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     []
   );
 
+  const speakWithBrowser = useCallback((text: string, key: string, token: number) => {
+    if (!('speechSynthesis' in window) || !('SpeechSynthesisUtterance' in window)) {
+      throw new LocalSpeechError(
+        'browser-compatibility',
+        'This browser does not support built-in speech synthesis.'
+      );
+    }
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'en-US';
+    utterance.rate = playbackSpeedRef.current;
+    utterance.volume = audioVolumeRef.current;
+    browserSpeechActiveRef.current = true;
+    browserUtteranceRef.current = utterance;
+    activeSpeechKeyRef.current = key;
+    speechPhaseRef.current = 'speaking';
+    setSpeechBackend('browser');
+    setIsAudioLoading(false);
+    setIsSpeaking(true);
+
+    utterance.onboundary = (event) => {
+      if (token !== utteranceTokenRef.current) return;
+      const start = event.charIndex;
+      if (start < 0 || start >= text.length) return;
+      const matchedWord = text
+        .slice(start)
+        .match(/^[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/u)?.[0];
+      const length = event.charLength > 0 ? event.charLength : matchedWord?.length ?? 0;
+      if (length > 0) setSpokenWordRange({ start, end: start + length });
+    };
+    utterance.onend = () => {
+      if (token !== utteranceTokenRef.current) return;
+      browserSpeechActiveRef.current = false;
+      browserUtteranceRef.current = null;
+      setIsSpeaking(false);
+      setSpokenWordRange(null);
+      speechPhaseRef.current = 'done';
+    };
+    utterance.onerror = (event) => {
+      if (token !== utteranceTokenRef.current || event.error === 'canceled') return;
+      browserSpeechActiveRef.current = false;
+      browserUtteranceRef.current = null;
+      setIsSpeaking(false);
+      setSpokenWordRange(null);
+      speechPhaseRef.current = 'done';
+      speechBackendFailureRef.current = true;
+      setSpeechNotice(`Browser speech could not play: ${event.error}.`);
+    };
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+  }, []);
+
   const speakCurrentScene = useCallback(
     async (
       sceneToSpeak: VisualScene,
@@ -294,17 +336,16 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
       speechPhaseRef.current = 'loading';
       setIsAudioLoading(true);
       setSpeechNotice(null);
-      setModelDownloadProgress(null);
 
       try {
         let prepared = speechCacheRef.current.get(key);
         if (!prepared) {
-          const generated = await synthesizeLocalSpeech(text, voiceId, setModelDownloadProgress);
+          const generated = await synthesizeLocalSpeech(text, voiceId);
           if (utteranceTokenRef.current !== token) return;
 
           speechBackendFailureRef.current = false;
           prepared = {
-            url: URL.createObjectURL(createWavBlob(generated.audio)),
+            url: URL.createObjectURL(generated.audio),
             wordTimings: generated.wordTimings,
           };
           speechCacheRef.current.set(key, prepared);
@@ -317,6 +358,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
           }
         }
         if (utteranceTokenRef.current !== token) return;
+        setSpeechBackend('headtts');
 
         if (!isPlayingRef.current && !manualSpeechActiveRef.current) {
           speechPhaseRef.current = 'paused';
@@ -328,26 +370,33 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
       } catch (err: unknown) {
         if (utteranceTokenRef.current !== token) return;
         setIsAudioLoading(false);
-        setIsSpeaking(false);
         setAudioProgressRatio(null);
         setSpokenWordRange(null);
-        manualSpeechActiveRef.current = false;
-        speechPhaseRef.current = 'done';
-        speechBackendFailureRef.current = true;
         const detail = err instanceof Error ? err.message : String(err);
-        console.error('Local Kokoro narration failed:', err);
-        if (/module web worker/i.test(detail)) {
+        console.error('HeadTTS narration failed; attempting browser speech fallback:', err);
+        setSpeechNotice(
+          `${err instanceof LocalSpeechError ? err.message : `HeadTTS narration failed: ${detail}`}. Using the lower-quality voice built into this browser.`
+        );
+        if (!isPlayingRef.current && !manualSpeechActiveRef.current) {
+          speechPhaseRef.current = 'paused';
+          return;
+        }
+        try {
+          speakWithBrowser(text, key, token);
+        } catch (fallbackError: unknown) {
+          setIsSpeaking(false);
+          manualSpeechActiveRef.current = false;
+          speechPhaseRef.current = 'done';
+          speechBackendFailureRef.current = true;
+          const fallbackDetail =
+            fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
           setSpeechNotice(
-            'The browser could not start Kokoro’s local speech worker. Try a current browser with module Web Worker support and check that downloads from jsDelivr and Hugging Face are allowed.'
-          );
-        } else {
-          setSpeechNotice(
-            `Could not load or run the free Kokoro speech model. Check your internet connection and device memory, then try again. (${detail.slice(0, 180)})`
+            `HeadTTS narration failed (${detail.slice(0, 100)}); browser speech is unavailable (${fallbackDetail}).`
           );
         }
       }
     },
-    [cancelSpeech, playPreparedAudio]
+    [cancelSpeech, playPreparedAudio, speakWithBrowser]
   );
 
   useEffect(() => {
@@ -388,12 +437,20 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     cancelSpeech();
   }, [lessonResetKey, lesson.source, cancelSpeech]);
 
-  // Adjust live audio playbackRate smoothly without restarting the track
+  // Apply playback settings to active server audio or browser speech.
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = Math.max(0.75, Math.min(1.5, playbackSpeed));
     }
+    if (browserUtteranceRef.current) {
+      browserUtteranceRef.current.rate = Math.max(0.75, Math.min(1.5, playbackSpeed));
+    }
   }, [playbackSpeed]);
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.volume = audioVolume;
+    if (browserUtteranceRef.current) browserUtteranceRef.current.volume = audioVolume;
+  }, [audioVolume]);
 
   // Clear selected canvas region when changing scenes
   useEffect(() => {
@@ -413,6 +470,14 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     if (!isPlaying) {
       if (audioRef.current && !audioRef.current.paused) {
         audioRef.current.pause();
+        setIsSpeaking(false);
+        speechPhaseRef.current = 'paused';
+      } else if (
+        browserSpeechActiveRef.current &&
+        window.speechSynthesis.speaking &&
+        !window.speechSynthesis.paused
+      ) {
+        window.speechSynthesis.pause();
         setIsSpeaking(false);
         speechPhaseRef.current = 'paused';
       }
@@ -443,6 +508,12 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
       return;
     }
     if (speechPhaseRef.current === 'paused' && activeSpeechKeyRef.current === key) {
+      if (browserSpeechActiveRef.current) {
+        window.speechSynthesis.resume();
+        setIsSpeaking(true);
+        speechPhaseRef.current = 'speaking';
+        return;
+      }
       const cached = speechCacheRef.current.get(key);
       if (audioRef.current) {
         const prepared = cached ?? {
@@ -899,13 +970,13 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 {!isMuted && isAudioLoading && (
                   <span className="text-xs text-slate-500 inline-flex items-center gap-1">
                     · <Loader2 className="w-3 h-3 animate-spin" />
-                    {modelDownloadProgress?.lengthComputable && modelDownloadProgress.total > 0
-                      ? `Loading Kokoro ${Math.min(100, Math.round((modelDownloadProgress.loaded / modelDownloadProgress.total) * 100))}%`
-                      : 'Preparing local AI voiceover...'}
+                    Generating HeadTTS narration...
                   </span>
                 )}
                 {!isMuted && isSpeaking && (
-                  <span className="text-xs text-slate-500">· Kokoro voice speaking</span>
+                  <span className="text-xs text-slate-500">
+                    · {speechBackend === 'browser' ? 'Browser fallback speaking' : 'HeadTTS voice speaking'}
+                  </span>
                 )}
               </div>
               {hasDiagramHints && (
@@ -1120,10 +1191,24 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                     </button>
                   ))}
                 </div>
+                <label className="flex items-center gap-2 text-xs text-slate-600">
+                  <Volume2 className="w-4 h-4" />
+                  <span className="sr-only">Voiceover volume</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={audioVolume}
+                    onChange={(event) => setAudioVolume(Number(event.target.value))}
+                    aria-label="Voiceover volume"
+                    className="w-20 accent-indigo-700"
+                  />
+                </label>
               </div>
             </div>
 
-            {/* Local Kokoro voice controls */}
+            {/* HeadTTS voice controls */}
             <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -1150,8 +1235,8 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                     onChange={(e) => setSelectedVoiceId(e.target.value)}
                     className="max-w-[270px] truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-700 focus:outline-none"
                   >
-                    <optgroup label="Kokoro · on-device AI">
-                      {KOKORO_VOICES.map((voice) => (
+                    <optgroup label="HeadTTS · server narration">
+                      {HEADTTS_VOICES.map((voice) => (
                         <option key={voice.id} value={voice.id}>
                           {voice.label}
                         </option>
@@ -1170,10 +1255,6 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 </label>
               </div>
             </div>
-            <p className="text-[11px] text-slate-400">
-              Kokoro runs in this browser without a speech API key. Available voices are American
-              and British English; this model does not include a Malawian voice.
-            </p>
 
             {/* Scene Progression Selector Strip */}
             <div className="pt-2 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-4 gap-2">

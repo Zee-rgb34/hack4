@@ -2,66 +2,78 @@
 
 **Tagline:** *Don't Just Read It. See It. Understand It.*
 
-VisualLearn transforms educational questions and classroom concepts into interactive, step-by-step HTML5 Canvas animations accompanied by synchronized, in-browser Kokoro voiceover narration and subtitles.
+VisualLearn turns educational questions and classroom concepts into interactive, step-by-step HTML5 Canvas animations. Narration uses the official HeadTTS server implementation with its Kokoro model, alongside synchronized subtitles and animation.
 
-## Running Locally in Visual Studio Code
+## Requirements
 
-1. **Unzip and open in VS Code**:
-   - Extract the downloaded archive and open the folder in Visual Studio Code (`File > Open Folder...`).
-   - Accept the recommended extensions prompt (Tailwind CSS IntelliSense) if shown.
+- Node.js `^20.19.0` or `>=22.12.0`.
+- Internet access on the inference host for the first model and voice downloads.
+- A persistent Node.js process and writable cache directories for production server inference.
 
-2. **Install dependencies**:
+## Run locally
+
+1. Install dependencies:
    ```powershell
    npm install
    ```
-
-3. **Configure environment variables**:
-   - Copy `.env.example` to `.env`:
-     ```powershell
-     Copy-Item .env.example .env
-     ```
-     - Set your Gemini API key inside `.env` for AI lesson generation and follow-up answers:
-     ```env
-     GEMINI_API_KEY="your_gemini_api_key_here"
-     ```
-     *(The Kokoro voiceover does not use this key or any speech API. All 6 built-in sample lessons work without a Gemini key.)*
-
-4. **Start the development server**:
-   ```bash
+2. Copy `.env.example` to `.env`. Add a Gemini API key if you want to generate new AI lessons and use follow-up answers. Sample lessons and HeadTTS narration do not need a Gemini key.
+3. Start the website and the local CPU HeadTTS server:
+   ```powershell
    npm run dev
    ```
-   Open `http://localhost:3000` in your browser.
+4. Open the URL printed by the server (usually `http://localhost:3000`). HeadTTS loads its model on first use; the initial narration can take longer and downloads model/voice files from Hugging Face.
 
-5. **Typecheck and Production Build**:
-   ```bash
-   npm run lint
-   npm run build
-   $env:NODE_ENV = 'production'; npm start
-   ```
+The combined command starts the app and HeadTTS as separate Node processes. To run only the inference server, use `npm run headtts`; to run the app with an already-running remote/private HeadTTS server, set `HEADTTS_SERVER_URL` and run `npm start`.
 
-## Project Structure
+Check the app and inference server:
+```powershell
+Invoke-RestMethod http://localhost:3000/api/health
+Invoke-RestMethod http://localhost:3000/api/speech/status
+```
 
-- `server.ts` — Express server integrating the Gemini API (`@google/genai`), structured JSON validation/repair, follow-up Q&A, Vite dev middleware, and project source ZIP export.
-- `src/App.tsx` — Root application shell, routing views, and lesson state management.
-- `src/services/localSpeech.ts` — Lazy-loaded HeadTTS/Kokoro inference in the learner's browser, with WebGPU/WASM backends and word timing data.
-- `src/engine/` — Dynamic HTML5 Canvas animation engine (`AnimationCanvas.tsx` and 8 modular renderers for particles, math, process flows, orbital astronomy, circuits/waves, computer networks/binary, historical timelines, and anatomy/conceptual diagrams).
-- `src/components/` — Landing page, interactive Lesson Workspace (with synchronized voiceover & subtitles), Explore gallery, My Lessons (`localStorage`), About, and Share & Export view.
-- `src/data/sampleLessons.ts` — 6 offline-ready demonstration lessons across Physics, Mathematics, Biology, Geography, Computer Studies, and History.
+In the lesson workspace, use **Replay Voiceover** to generate/play the current scene. Play, pause/resume, stop, replay, volume, speed, voice selection, word highlighting, and subtitles are provided. If server narration is unavailable, the UI explicitly reports that it is using the lower-quality voice built into the browser; this fallback can be paused/resumed and stopped through the same controls.
+
+Run checks and a production build:
+```powershell
+npm run lint
+npm run build
+npm start
+```
+
+## HeadTTS architecture and deployment
+
+The browser sends only the selected scene's actual narration text and approved voice ID to the same-origin `/api/speech/synthesize` route. Express validates the input, downloads the selected public voice file once, and proxies synthesis to the official HeadTTS REST endpoint. The bundled HeadTTS Node worker uses CPU inference with q8 weights; word timestamps returned by HeadTTS drive subtitle highlighting. Longer narration is split at whitespace to respect the official 500-character request limit.
+
+The Node server is primary, so students do not need WebGPU or module Web Worker support. Transformers.js and HeadTTS are installed from npm; dictionaries are packaged locally. The model and voice assets are still downloaded from Hugging Face. If the server cannot be reached or synthesis fails, the browser's built-in Speech Synthesis API is used with a visible fallback notice. It does not use a paid API.
+
+Configure:
+
+- `HEADTTS_PORT` — local inference server port (default `8882`).
+- `HEADTTS_SERVER_URL` — private HeadTTS REST server URL (default `http://127.0.0.1:8882`). A non-loopback URL means `npm start` will not launch a local inference process.
+- `HEADTTS_DATA_DIR` — writable directory for downloaded voice files (default `.cache/headtts`).
+- `PORT` — public app server port, set by many hosting platforms.
+
+Keep the inference port private and firewall it from public access; expose the app port only. For production, deploy the app and inference process on a host that supports persistent Node.js processes, outbound HTTPS downloads, sufficient CPU/RAM, and writable storage. If they run separately, the app must be able to reach the private inference URL over the network. The HeadTTS model cache uses the Transformers.js default at `node_modules/@huggingface/transformers/.cache`; the voice cache is in `HEADTTS_DATA_DIR`. Persist these caches where the host permits, or expect model/assets to download again after an instance is replaced.
+
+HeadTTS and Kokoro are free/open-source software; that does not make server hosting, compute, bandwidth, or persistent storage free. No hosting provider is configured in this repository, so production hosting costs and persistent-process/WebSocket/network support must be confirmed with your provider. This integration uses REST between the app and HeadTTS.
+
+The English voice list includes American and British voices. The available model does not provide a Malawian voice or accent control; a subtle Malawian accent is not promised.
+
+## Project structure
+
+- `server.ts` — Express app, Gemini lesson generation, follow-up Q&A, and the same-origin HeadTTS proxy.
+- `scripts/start-headtts.mjs` — starts the official HeadTTS Node server with CPU/q8 inference and local REST access.
+- `scripts/start-all.mjs` — manages the app and optional local inference processes.
+- `src/services/localSpeech.ts` — requests server-generated audio and combines audio/timing segments.
+- `src/components/LessonWorkspace.tsx` — audio player, voice selection, subtitles, and animation synchronization.
+- `src/engine/` — dynamic HTML5 Canvas animation engine and modular renderers.
+- `src/data/sampleLessons.ts` — offline-ready demonstration lessons.
 
 ## Learning data (CSV) integration
 
 `data/learning_adjusted_years.csv` (Learning-Adjusted Years of School) is loaded by `server.ts` at startup.
 - `GET /api/countries` lists the countries for the landing-page dropdown.
-- When a student picks a country, the server finds its latest value, groups it into a learning-gap tier
-  (below 4, 4 to 6.99, 7 to 9.49, 9.5+) and adds language and example rules to the Gemini prompt.
+- When a student picks a country, the server finds its latest value, groups it into a learning-gap tier (below 4, 4 to 6.99, 7 to 9.49, 9.5+) and adds language and example rules to the Gemini prompt.
 - Each lesson shows a banner with the country's value and tier. Country is optional.
 
-## Free in-browser voiceover
-
-Lesson narration is synthesized locally in the browser with [HeadTTS](https://github.com/met4citizen/HeadTTS) and the [Kokoro 82M timestamped model](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped). HeadTTS tries WebGPU first and falls back to WASM. Speech generation does not use Gemini, require an API key, or send narration text to a speech provider. Gemini remains a separate requirement only for generating new AI lessons and follow-up answers.
-
-The speech model is loaded only when narration is first requested. Its model and voice assets are fetched from jsDelivr and Hugging Face; browsers cache downloaded assets where supported, so later lessons do not normally download the model again. The initial download can be large and requires an internet connection.
-
-Available Kokoro English voices are American and British English. This model does not provide a Malawian voice or a Malawian accent control, so the interface does not claim that it does. Voice selection and playback speed are available in the lesson controls.
-
-HeadTTS is MIT licensed; the Kokoro timestamped model and its voices are Apache-2.0 licensed. The browser runtime, Transformers.js, is Apache-2.0 licensed. See the [HeadTTS license](https://github.com/met4citizen/HeadTTS/blob/main/LICENSE), [Kokoro model card/license](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped), and [Transformers.js license](https://github.com/huggingface/transformers.js/blob/main/LICENSE) for terms and attribution. The bundled HeadTTS MIT notice is also included in [`public/third-party-notices.txt`](./public/third-party-notices.txt).
+HeadTTS is MIT licensed; the Kokoro timestamped model and its voices are Apache-2.0 licensed. See the [HeadTTS license](https://github.com/met4citizen/HeadTTS/blob/main/LICENSE), [Kokoro model card/license](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped), and the bundled [third-party notices](./public/third-party-notices.txt).

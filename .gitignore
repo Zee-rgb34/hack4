@@ -1,12 +1,14 @@
+
 node_modules/
 build/
 dist/
 coverage/
 .DS_Store
 *.log
+
+# Environment files
 .env*
 !.env.example
-
 
 # Python environments
 .venv/
@@ -17,5 +19,5 @@ __pycache__/
 # Jupyter
 .ipynb_checkpoints/
 
-# Local environment files
-.env
+# Cache
+.cache/

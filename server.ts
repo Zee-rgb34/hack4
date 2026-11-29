@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import JSZip from 'jszip';
+import { DEFAULT_HEADTTS_VOICE, HEADTTS_VOICES } from './src/constants/headttsVoices.ts';
 import type { LearningLevel } from './src/types/lesson.ts';
 import { validateAndNormalizeLesson } from './src/utils/lessonValidator.ts';
 
@@ -17,6 +18,115 @@ const configuredPort = Number(process.env.PORT);
 const HAS_EXPLICIT_PORT = Number.isInteger(configuredPort) && configuredPort > 0;
 const DEFAULT_PORT = HAS_EXPLICIT_PORT ? configuredPort : 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
+const HEADTTS_DATA_DIR = path.resolve(
+  __dirname,
+  process.env.HEADTTS_DATA_DIR || '.cache/headtts'
+);
+const HEADTTS_VOICE_DIR = path.join(HEADTTS_DATA_DIR, 'voices');
+const HEADTTS_BASE_URL = new URL(
+  process.env.HEADTTS_SERVER_URL ||
+    `http://127.0.0.1:${process.env.HEADTTS_PORT || 8882}`
+);
+const HEADTTS_VOICE_BASE_URL =
+  'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/main/voices/';
+const ALLOWED_HEADTTS_VOICES = new Set(HEADTTS_VOICES.map(({ id }) => id));
+const MAX_NARRATION_LENGTH = 10_000;
+
+class SpeechServiceError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 502
+  ) {
+    super(message);
+    this.name = 'SpeechServiceError';
+  }
+}
+
+function splitNarrationForHeadTTS(text: string): string[] {
+  const chunks: string[] = [];
+  let chunk = '';
+  for (const word of text.trim().split(/\s+/)) {
+    if (word.length > 500) {
+      throw new SpeechServiceError(
+        'INVALID_NARRATION',
+        'A word in the narration exceeds HeadTTS’s 500-character input limit.',
+        400
+      );
+    }
+    const candidate = chunk ? `${chunk} ${word}` : word;
+    if (candidate.length > 500) {
+      chunks.push(chunk);
+      chunk = word;
+    } else {
+      chunk = candidate;
+    }
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
+}
+
+async function ensureHeadTTSVoice(voice: string): Promise<void> {
+  const voicePath = path.join(HEADTTS_VOICE_DIR, `${voice}.bin`);
+  try {
+    await fs.promises.access(voicePath);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+
+  const response = await fetch(new URL(`${voice}.bin`, HEADTTS_VOICE_BASE_URL), {
+    signal: AbortSignal.timeout(45_000),
+  }).catch((error: unknown) => {
+    throw new SpeechServiceError(
+      'VOICE_DOWNLOAD_FAILED',
+      `Could not download the selected HeadTTS voice: ${error instanceof Error ? error.message : String(error)}`
+    );
+  });
+  if (!response.ok) {
+    throw new SpeechServiceError(
+      'VOICE_DOWNLOAD_FAILED',
+      `The selected HeadTTS voice download returned HTTP ${response.status}.`
+    );
+  }
+
+  const voiceData = Buffer.from(await response.arrayBuffer());
+  if (voiceData.length < 1024 || voiceData.length > 25 * 1024 * 1024) {
+    throw new SpeechServiceError(
+      'VOICE_DOWNLOAD_FAILED',
+      'The selected HeadTTS voice download was empty or unexpectedly large.'
+    );
+  }
+
+  await fs.promises.mkdir(HEADTTS_VOICE_DIR, { recursive: true });
+  const temporaryPath = `${voicePath}.${process.pid}.tmp`;
+  try {
+    await fs.promises.writeFile(temporaryPath, voiceData, { flag: 'wx' });
+    await fs.promises.rename(temporaryPath, voicePath);
+  } catch (error) {
+    await fs.promises.rm(temporaryPath, { force: true });
+    try {
+      await fs.promises.access(voicePath);
+    } catch {
+      throw new SpeechServiceError(
+        'VOICE_CACHE_FAILED',
+        `Could not save the selected HeadTTS voice: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+}
+
+async function probeHeadTTSServer(timeoutMs = 3_000): Promise<boolean> {
+  try {
+    const response = await fetch(new URL('/v1/hello', HEADTTS_BASE_URL), {
+      method: 'POST',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
 
 async function findAvailablePort(startPort: number): Promise<number> {
   for (let port = startPort; port < startPort + 100; port += 1) {
@@ -410,8 +520,210 @@ async function startServer() {
   }
   app.use(express.json({ limit: '1mb' }));
 
+  const speechRateLimits = new Map<string, { count: number; resetAt: number }>();
+  const speechQueue: Array<() => void> = [];
+  let speechBusy = false;
+
+  async function acquireSpeechSlot(): Promise<void> {
+    if (!speechBusy) {
+      speechBusy = true;
+      return;
+    }
+    if (speechQueue.length >= 2) {
+      throw new SpeechServiceError(
+        'HEADTTS_BUSY',
+        'The narration service is busy. Please wait a moment and try again.',
+        503
+      );
+    }
+    await new Promise<void>((resolve) => speechQueue.push(resolve));
+  }
+
+  function releaseSpeechSlot(): void {
+    const next = speechQueue.shift();
+    if (next) {
+      next();
+    } else {
+      speechBusy = false;
+    }
+  }
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, aiConfigured: Boolean(getGeminiClient()) });
+  });
+
+  app.get('/api/speech/status', async (_req, res) => {
+    const available = await probeHeadTTSServer();
+    res.status(available ? 200 : 503).json({
+      available,
+      engine: 'HeadTTS',
+      message: available
+        ? 'The HeadTTS inference server is reachable.'
+        : 'The HeadTTS inference server is unavailable; browser speech can be used instead.',
+    });
+  });
+
+  app.post('/api/speech/synthesize', async (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const voice = typeof req.body?.voice === 'string' ? req.body.voice : DEFAULT_HEADTTS_VOICE;
+    if (!text) {
+      res.status(400).json({ code: 'INVALID_NARRATION', error: 'Narration text is required.' });
+      return;
+    }
+    if (text.length > MAX_NARRATION_LENGTH) {
+      res.status(413).json({
+        code: 'NARRATION_TOO_LONG',
+        error: `Narration must be no longer than ${MAX_NARRATION_LENGTH} characters.`,
+      });
+      return;
+    }
+    if (!ALLOWED_HEADTTS_VOICES.has(voice)) {
+      res.status(400).json({
+        code: 'INVALID_VOICE',
+        error: 'Choose one of the supported HeadTTS English voices.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const clientKey = req.ip || req.socket.remoteAddress || 'unknown';
+    const rateLimit = speechRateLimits.get(clientKey);
+    if (rateLimit && rateLimit.resetAt > now && rateLimit.count >= 20) {
+      res.setHeader('Retry-After', Math.ceil((rateLimit.resetAt - now) / 1000));
+      res.status(429).json({
+        code: 'SPEECH_RATE_LIMIT',
+        error: 'Too many narration requests. Please wait a few minutes before trying again.',
+      });
+      return;
+    }
+    speechRateLimits.set(
+      clientKey,
+      rateLimit && rateLimit.resetAt > now
+        ? { count: rateLimit.count + 1, resetAt: rateLimit.resetAt }
+        : { count: 1, resetAt: now + 10 * 60 * 1000 }
+    );
+    if (speechRateLimits.size > 2000) {
+      for (const [key, value] of speechRateLimits) {
+        if (value.resetAt <= now) speechRateLimits.delete(key);
+      }
+    }
+
+    try {
+      await acquireSpeechSlot();
+    } catch (error) {
+      const serviceError =
+        error instanceof SpeechServiceError
+          ? error
+          : new SpeechServiceError('HEADTTS_BUSY', 'The narration service is busy.', 503);
+      res.status(serviceError.status).json({ code: serviceError.code, error: serviceError.message });
+      return;
+    }
+
+    try {
+      if (!(await probeHeadTTSServer())) {
+        throw new SpeechServiceError(
+          'HEADTTS_UNAVAILABLE',
+          'The HeadTTS inference server is not responding. Check that the Node.js speech process is running.'
+        );
+      }
+      await ensureHeadTTSVoice(voice);
+
+      const segments: Array<{
+        audio: string;
+        words: string[];
+        wtimes: number[];
+        wdurations: number[];
+      }> = [];
+      for (const input of splitNarrationForHeadTTS(text)) {
+        const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            input,
+            voice,
+            language: 'en-us',
+            speed: 0.9,
+            audioEncoding: 'wav',
+          }),
+          signal: AbortSignal.timeout(180_000),
+        }).catch((error: unknown) => {
+          const timedOut =
+            error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+          throw new SpeechServiceError(
+            timedOut ? 'HEADTTS_TIMEOUT' : 'HEADTTS_UNAVAILABLE',
+            timedOut
+              ? 'HeadTTS timed out. On first use, the CPU model may still be downloading or initializing; check Hugging Face access and the inference-server logs.'
+              : `Could not connect to the HeadTTS inference server: ${error instanceof Error ? error.message : String(error)}`
+          );
+        });
+
+        let result: {
+          audio?: unknown;
+          words?: unknown;
+          wtimes?: unknown;
+          wdurations?: unknown;
+          error?: unknown;
+        };
+        try {
+          result = (await response.json()) as typeof result;
+        } catch {
+          throw new SpeechServiceError(
+            'HEADTTS_INVALID_RESPONSE',
+            `HeadTTS returned an invalid response (HTTP ${response.status}).`
+          );
+        }
+        if (!response.ok || result.error) {
+          const backendError =
+            typeof result.error === 'string'
+              ? result.error
+              : `HeadTTS returned HTTP ${response.status} while generating narration.`;
+          const code = /voice/i.test(backendError)
+            ? 'HEADTTS_VOICE_FAILED'
+            : /model|download|network|fetch|transformers/i.test(backendError)
+            ? 'HEADTTS_MODEL_LOADING'
+            : 'HEADTTS_SYNTHESIS_FAILED';
+          throw new SpeechServiceError(
+            code,
+            backendError
+          );
+        }
+        if (
+          typeof result.audio !== 'string' ||
+          !Array.isArray(result.words) ||
+          !Array.isArray(result.wtimes) ||
+          !Array.isArray(result.wdurations)
+        ) {
+          throw new SpeechServiceError(
+            'HEADTTS_INVALID_RESPONSE',
+            'HeadTTS returned audio without the expected word timing metadata.'
+          );
+        }
+        segments.push({
+          audio: result.audio,
+          words: result.words.filter((word): word is string => typeof word === 'string'),
+          wtimes: result.wtimes.filter((time): time is number => typeof time === 'number'),
+          wdurations: result.wdurations.filter(
+            (duration): duration is number => typeof duration === 'number'
+          ),
+        });
+      }
+
+      res.json({ engine: 'HeadTTS', segments });
+    } catch (error) {
+      const serviceError =
+        error instanceof SpeechServiceError
+          ? error
+          : new SpeechServiceError(
+              'HEADTTS_ERROR',
+              `HeadTTS could not generate narration: ${error instanceof Error ? error.message : String(error)}`
+            );
+      res.status(serviceError.status).json({
+        code: serviceError.code,
+        error: serviceError.message,
+      });
+    } finally {
+      releaseSpeechSlot();
+    }
   });
 
   app.get('/api/countries', (_req, res) => {
