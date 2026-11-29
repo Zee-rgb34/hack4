@@ -1,19 +1,48 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import JSZip from 'jszip';
 import type { LearningLevel } from './src/types/lesson.ts';
 import { validateAndNormalizeLesson } from './src/utils/lessonValidator.ts';
-import { getAccent } from './src/constants/accents.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const configuredPort = Number(process.env.PORT);
+const HAS_EXPLICIT_PORT = Number.isInteger(configuredPort) && configuredPort > 0;
+const DEFAULT_PORT = HAS_EXPLICIT_PORT ? configuredPort : 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
+
+async function findAvailablePort(startPort: number): Promise<number> {
+  for (let port = startPort; port < startPort + 100; port += 1) {
+    const available = await new Promise<boolean>((resolve, reject) => {
+      const probe = createNetServer();
+      probe.once('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EADDRINUSE') {
+          resolve(false);
+        } else {
+          reject(error);
+        }
+      });
+      probe.listen(port, '0.0.0.0', () => {
+        probe.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve(true);
+          }
+        });
+      });
+    });
+    if (available) return port;
+  }
+  throw new Error(`No free port found between ${startPort} and ${startPort + 99}.`);
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -372,43 +401,13 @@ Produce valid, complete JSON matching the schema for "${question}" at learningLe
   return recheck.lesson;
 }
 
-const NEURAL_VOICE_PROFILES = [
-  {
-    id: 'gemini-kore-african-educator',
-    voiceName: 'Kore',
-    label: 'Warm Educator (Female · Neural Voice Design)',
-    description: 'Warm, expressive African English classroom educator cadence with natural pacing.',
-    styleBase:
-      'Speak as a warm, friendly, expressive African English educator teaching students in a bright classroom. Use natural conversational rhythm, clear pauses between ideas, gentle emphasis on key concepts, and clear pronunciation of scientific terms and numbers. Never sound robotic or monotone.',
-  },
-  {
-    id: 'gemini-charon-african-educator',
-    voiceName: 'Charon',
-    label: 'Calm Mentor (Male · Neural Voice Design)',
-    description: 'Composed, reassuring African English mentor tone with clear articulation.',
-    styleBase:
-      'Speak as a calm, reassuring, articulate African English teacher guiding a student step by step. Use natural intonation, measured pacing, warm human expression, and thoughtful pauses. Avoid monotone delivery.',
-  },
-  {
-    id: 'gemini-zephyr-african-storyteller',
-    voiceName: 'Zephyr',
-    label: 'Expressive Storyteller (Neural Voice Design)',
-    description: 'Lively, curious storytelling cadence ideal for Beginner narratives and analogies.',
-    styleBase:
-      'Speak as an engaging, lively African English storyteller and teacher who sparks curiosity. Use expressive warmth, dynamic emphasis, realistic pauses, and friendly conversational rhythm.',
-  },
-  {
-    id: 'gemini-puck-african-guide',
-    voiceName: 'Puck',
-    label: 'Energetic Guide (Neural Voice Design)',
-    description: 'Upbeat, encouraging educator voice with clear conversational flow.',
-    styleBase:
-      'Speak as an upbeat, encouraging African English science and math guide. Use crisp articulation, energetic human warmth, and natural teaching pauses.',
-  },
-];
-
 async function startServer() {
   const app = express();
+  const httpServer = createHttpServer(app);
+  const port = HAS_EXPLICIT_PORT ? DEFAULT_PORT : await findAvailablePort(DEFAULT_PORT);
+  if (port !== DEFAULT_PORT) {
+    console.warn(`Port ${DEFAULT_PORT} is already in use; using ${port}.`);
+  }
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -420,144 +419,6 @@ async function startServer() {
       .map(({ name, code, lays, year }) => ({ name, code, lays, year }))
       .sort((a, b) => a.name.localeCompare(b.name));
     res.json({ countries });
-  });
-
-  app.get('/api/tts/voices', (_req, res) => {
-    res.json({
-      provider: 'gemini-neural-tts',
-      aiConfigured: Boolean(getGeminiClient()),
-      voices: NEURAL_VOICE_PROFILES.map(({ id, voiceName, label, description }) => ({
-        id,
-        voiceName,
-        label,
-        description,
-      })),
-    });
-  });
-
-  const TTS_CACHE_MAX = 40;
-  const ttsAudioCache = new Map<string, { audioBase64: string; model: string; voiceId: string }>();
-
-  function getCachedTts(key: string) {
-    const hit = ttsAudioCache.get(key);
-    if (!hit) return null;
-    ttsAudioCache.delete(key);
-    ttsAudioCache.set(key, hit);
-    return hit;
-  }
-
-  function setCachedTts(key: string, val: { audioBase64: string; model: string; voiceId: string }) {
-    if (ttsAudioCache.has(key)) {
-      ttsAudioCache.delete(key);
-    } else if (ttsAudioCache.size >= TTS_CACHE_MAX) {
-      const oldestKey = ttsAudioCache.keys().next().value;
-      if (oldestKey) ttsAudioCache.delete(oldestKey);
-    }
-    ttsAudioCache.set(key, val);
-  }
-
-  app.post('/api/tts/speak', async (req, res) => {
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    const profileId = typeof req.body?.voiceId === 'string' ? req.body.voiceId : '';
-    const learningLevel = normalizeLevel(req.body?.learningLevel);
-    const accent = getAccent(typeof req.body?.country === 'string' ? req.body.country : '');
-
-    if (!text) {
-      res.status(400).json({ error: 'Text is required for speech synthesis.' });
-      return;
-    }
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'Gemini API key is not configured for neural voiceover.',
-        code: 'API_KEY_MISSING',
-      });
-      return;
-    }
-
-    const profile =
-      NEURAL_VOICE_PROFILES.find((v) => v.id === profileId) ?? NEURAL_VOICE_PROFILES[0];
-
-    const cacheKey = `${profile.id}:${learningLevel}:${accent.label}:${text}`;
-    const cached = getCachedTts(cacheKey);
-    if (cached) {
-      res.json({
-        audioBase64: cached.audioBase64,
-        mimeType: 'audio/wav',
-        model: cached.model,
-        voiceId: cached.voiceId,
-        cached: true,
-      });
-      return;
-    }
-
-
-    async function synthesizeWithModel(model: string) {
-      const aiAlpha = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        apiVersion: 'v1alpha',
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-
-      const response = await withRetry(() =>
-        aiAlpha.models.generateContent({
-          model,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `Say in clear standard English, as a kind, real human teacher. Pronounce every word fully and correctly, especially w, th, r and l sounds, so a young learner understands each word. Keep only a very light ${accent.label} flavour, never exaggerated. Steady, slightly slow pace with gentle pauses: ${text}`,
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: profile.voiceName },
-              },
-            },
-          },
-        })
-      );
-      return response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data ?? null;
-    }
-
-    try {
-      let base64Audio: string | null = null;
-      let usedModel = 'gemini-3.8-flash-tts';
-      try {
-        base64Audio = await synthesizeWithModel('gemini-3.8-flash-tts');
-      } catch {
-        usedModel = 'gemini-3.8-flash-lite-tts';
-        base64Audio = await synthesizeWithModel('gemini-3.8-flash-lite-tts');
-      }
-
-      if (!base64Audio) {
-        res.status(502).json({ error: 'Neural TTS returned no audio data.' });
-        return;
-      }
-
-      setCachedTts(cacheKey, {
-        audioBase64: base64Audio,
-        model: usedModel,
-        voiceId: profile.id,
-      });
-
-      res.json({
-        audioBase64: base64Audio,
-        mimeType: 'audio/wav',
-        model: usedModel,
-        voiceId: profile.id,
-        cached: false,
-      });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to generate neural voiceover.';
-      res.status(503).json({ error: message });
-    }
   });
 
   app.post('/api/lessons/generate', async (req, res) => {
@@ -763,7 +624,10 @@ Respond accurately, clearly, and encouragingly in 2-4 plain sentences tailored t
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer, clientPort: port },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -777,9 +641,21 @@ Respond accurately, clearly, and encouragingly in 2-4 plain sentences tailored t
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`VisualLearn server listening on http://localhost:${PORT}`);
+  httpServer.once('error', (error: NodeJS.ErrnoException) => {
+    const detail =
+      error.code === 'EADDRINUSE'
+        ? `Port ${port} became unavailable before the server could start.`
+        : error.message;
+    console.error(`Unable to start VisualLearn server: ${detail}`);
+    process.exitCode = 1;
+  });
+  httpServer.listen(port, '0.0.0.0', () => {
+    console.log(`VisualLearn server listening on http://localhost:${port}`);
   });
 }
 
-startServer();
+void startServer().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`Unable to start VisualLearn server: ${message}`);
+  process.exitCode = 1;
+});
