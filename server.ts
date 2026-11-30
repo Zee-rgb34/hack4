@@ -3,12 +3,13 @@ import express from 'express';
 import fs from 'fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
+import { randomBytes } from 'node:crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import Groq, { APIError, APIConnectionError } from 'groq-sdk';
 import JSZip from 'jszip';
 import { DEFAULT_HEADTTS_VOICE, HEADTTS_VOICES } from './src/constants/headttsVoices.ts';
-import type { LearningLevel } from './src/types/lesson.ts';
+import type { LearningLevel, LessonPlan } from './src/types/lesson.ts';
 import { validateAndNormalizeLesson } from './src/utils/lessonValidator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -17,7 +18,7 @@ const __dirname = path.dirname(__filename);
 const configuredPort = Number(process.env.PORT);
 const HAS_EXPLICIT_PORT = Number.isInteger(configuredPort) && configuredPort > 0;
 const DEFAULT_PORT = HAS_EXPLICIT_PORT ? configuredPort : 3000;
-const MODEL_NAME = 'gemini-4-hydrogen';
+let groqClient: Groq | null | undefined;
 const HEADTTS_DATA_DIR = path.resolve(
   __dirname,
   process.env.HEADTTS_DATA_DIR || '.cache/headtts'
@@ -31,6 +32,58 @@ const HEADTTS_VOICE_BASE_URL =
   'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/main/voices/';
 const ALLOWED_HEADTTS_VOICES = new Set(HEADTTS_VOICES.map(({ id }) => id));
 const MAX_NARRATION_LENGTH = 10_000;
+const speechAudioCache = new Map<
+  string,
+  { expiresAt: number; segment: { audio: string; words: string[]; wtimes: number[]; wdurations: number[] } }
+>();
+const lessonGenerationCache = new Map<
+  string,
+  { expiresAt: number; lesson: LessonPlan; learnerInsight: LearnerInsight | null }
+>();
+const lessonGenerationInFlight = new Map<string, Promise<LessonPlan>>();
+
+interface SharedLessonRecord {
+  id: string;
+  ownerToken: string;
+  visibility: 'public' | 'unlisted' | 'private';
+  lesson: LessonPlan;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const SHARES_FILE = path.join(
+  process.env.LESSON_SHARE_DATA_DIR
+    ? path.resolve(__dirname, process.env.LESSON_SHARE_DATA_DIR)
+    : path.join(__dirname, '.cache', 'lesson-shares.json')
+);
+const sharedLessons = new Map<string, SharedLessonRecord>();
+
+function loadSharedLessons(): void {
+  try {
+    const raw = fs.readFileSync(SHARES_FILE, 'utf8');
+    const records = JSON.parse(raw) as SharedLessonRecord[];
+    if (Array.isArray(records)) {
+      for (const record of records) {
+        if (record?.id && record?.lesson) sharedLessons.set(record.id, record);
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.warn('Could not load lesson shares:', error instanceof Error ? error.message : error);
+    }
+  }
+}
+
+function persistSharedLessons(): void {
+  try {
+    fs.mkdirSync(path.dirname(SHARES_FILE), { recursive: true });
+    fs.writeFileSync(SHARES_FILE, JSON.stringify([...sharedLessons.values()], null, 2), 'utf8');
+  } catch (error) {
+    console.warn('Could not persist lesson shares:', error instanceof Error ? error.message : error);
+  }
+}
+
+loadSharedLessons();
 
 class SpeechServiceError extends Error {
   constructor(
@@ -60,6 +113,36 @@ function splitNarrationForHeadTTS(text: string): string[] {
       chunk = word;
     } else {
       chunk = candidate;
+    }
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
+}
+
+function splitNarrationForStreaming(text: string): string[] {
+  const sentenceMatches =
+    text.trim().match(/[^.!?]+(?:[.!?]+|$)/gu) ?? [text.trim()];
+  const chunks: string[] = [];
+  let chunk = '';
+  for (const match of sentenceMatches) {
+    const sentence = match.trim();
+    if (!sentence) continue;
+    const candidate = chunk ? `${chunk} ${sentence}` : sentence;
+    if (candidate.length <= 500 && (chunk ? chunk.length + sentence.length : sentence.length) <= 180) {
+      chunk = candidate;
+    } else if (chunk) {
+      chunks.push(chunk);
+      chunk = sentence;
+    } else {
+      for (const word of sentence.split(/\s+/)) {
+        const next = chunk ? `${chunk} ${word}` : word;
+        if (next.length > 500) {
+          if (chunk) chunks.push(chunk);
+          chunk = word;
+        } else {
+          chunk = next;
+        }
+      }
     }
   }
   if (chunk) chunks.push(chunk);
@@ -154,19 +237,16 @@ async function findAvailablePort(startPort: number): Promise<number> {
   throw new Error(`No free port found between ${startPort} and ${startPort + 99}.`);
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+function getGroqClient(): Groq | null {
+  if (groqClient !== undefined) return groqClient;
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  groqClient = apiKey && apiKey !== 'MY_GROQ_API_KEY' ? new Groq({ apiKey }) : null;
+  return groqClient;
+}
+
+function getGroqModel(): string | null {
+  const model = process.env.GROQ_MODEL?.trim();
+  return model && model !== 'MY_GROQ_MODEL' ? model : null;
 }
 
 // ---------- Learning-Adjusted Years of School (CSV) ----------
@@ -390,24 +470,6 @@ CRITICAL EDUCATIONAL & RENDERING RULES:
 - Use high-contrast colors on dark canvas (#38BDF8, #10B981, #F59E0B, #F43F5E, #A78BFA, #22D3EE).
 - Use exact interactiveParams keys supported by the renderer: temperatureK (particles), leftValue/rightValue (math objects), coeffA/coeffB/coeffC (math graph), paramA/paramB (math geometry), flowSpeed (process_flow), orbitalSpeed/axialTiltDeg (orbital_astronomy), voltage/resistance (circuit), amplitude/frequency (wave), speedMultiplier/decimalValue (network_cs), rateMultiplier (anatomy_diagram).`;
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
-      if (!isTransient || attempt === maxRetries) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, 750 * Math.pow(2, attempt)));
-    }
-  }
-  throw lastErr;
-}
-
 function safeParseJson(rawText: string): { ok: true; data: unknown } | { ok: false } {
   const cleaned = rawText
     .replace(/^```(?:json)?\s*/i, '')
@@ -462,75 +524,203 @@ function getLevelPedagogyInstruction(level: LearningLevel): string {
 - Progress naturally from a concise hook to the visual demonstration and a memorable recap.`;
 }
 
-async function generateLessonWithGemini(
-  ai: GoogleGenAI,
+async function generateGroqJson(
+  client: Groq,
+  model: string,
+  systemInstruction: string,
+  prompt: string
+): Promise<string> {
+  const messages = [
+    { role: 'system' as const, content: systemInstruction },
+    { role: 'user' as const, content: prompt },
+  ];
+  let response;
+  try {
+    response = await client.chat.completions.create({
+      model,
+      messages,
+      response_format: { type: 'json_object' },
+      max_completion_tokens: 8192,
+    });
+  } catch (error: unknown) {
+    const jsonModeUnsupported =
+      error instanceof APIError &&
+      error.status === 400 &&
+      /json|response.?format/i.test(error.message);
+    if (!jsonModeUnsupported) throw error;
+
+    console.warn('Configured Groq model rejected JSON mode; retrying with prompt-enforced JSON.');
+    response = await client.chat.completions.create({
+      model,
+      messages,
+      max_completion_tokens: 8192,
+    });
+  }
+  return response.choices[0]?.message?.content?.trim() ?? '';
+}
+
+function validateGroqLesson(
+  raw: unknown,
+  question: string,
+  learningLevel: LearningLevel
+) {
+  const result = validateAndNormalizeLesson(raw, question, 'ai', learningLevel);
+  if (!result.valid) return result;
+  if (result.lesson.scenes.length < 3 || result.lesson.scenes.length > 4) {
+    return { valid: false as const, reason: 'Lesson must contain 3 to 4 scenes.' };
+  }
+  return result;
+}
+
+async function generateLessonWithGroq(
+  client: Groq,
+  model: string,
   question: string,
   subjectHint?: string,
   learningLevel: LearningLevel = 'intermediate',
   insight: LearnerInsight | null = null
-) {
+): Promise<LessonPlan> {
   const levelGuide = [getLevelPedagogyInstruction(learningLevel), getLearnerInstruction(insight)]
     .filter(Boolean)
     .join('\n\n');
   const prompt =
     subjectHint && subjectHint !== 'Auto-detect'
-      ? `Subject hint: ${subjectHint}\n${levelGuide}\nStudent question: "${question}"\n\nDesign a 3-4 scene animated visual lesson matching this exact learning level.`
-      : `${levelGuide}\nStudent question: "${question}"\n\nDetect the subject automatically and design a 3-4 scene animated visual lesson matching this exact learning level.`;
+      ? `Subject hint: ${subjectHint}\n${levelGuide}\nStudent question: "${question}"\n\nAnswer this exact question directly. Keep the lesson focused on the specific topic, entities, and cause or process the student asked about; do not substitute a merely related topic. Make the title and first scene clearly answer the question. Design exactly 3 scenes for an animated visual lesson matching this exact learning level.`
+      : `${levelGuide}\nStudent question: "${question}"\n\nDetect the subject automatically and answer this exact question directly. Keep the lesson focused on the specific topic, entities, and cause or process the student asked about; do not substitute a merely related topic. Make the title and first scene clearly answer the question. Design exactly 3 scenes for an animated visual lesson matching this exact learning level.`;
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: prompt,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    })
-  );
-
-  const text = (response.text ?? '').trim();
+  const text = await generateGroqJson(client, model, SYSTEM_INSTRUCTION, prompt);
   if (!text) {
-    throw new Error('Gemini returned an empty response.');
+    throw new Error('Groq returned an empty lesson response.');
   }
 
   let validationError = 'Malformed JSON output';
-  const parsedRes = safeParseJson(text);
-  if (parsedRes.ok) {
-    const check = validateAndNormalizeLesson(parsedRes.data, question, 'ai', learningLevel);
-    if (check.valid) {
-      return check.lesson;
-    }
+  const parsed = safeParseJson(text);
+  if (parsed.ok) {
+    const check = validateGroqLesson(parsed.data, question, learningLevel);
+    if (check.valid) return check.lesson;
     validationError = check.reason;
   }
 
-  // Attempt one structured repair/regeneration pass
-  const repairResp = await withRetry(() =>
-    ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: `${getLevelPedagogyInstruction(learningLevel)}
+  const repairedText = await generateGroqJson(
+    client,
+    model,
+    SYSTEM_INSTRUCTION,
+    `${getLevelPedagogyInstruction(learningLevel)}
 
 ${getLearnerInstruction(insight)}
 
-Produce valid, complete JSON matching the schema for "${question}" at learningLevel "${learningLevel}". Include accurate beginner, intermediate and advanced levelVariants for each scene. Previous attempt failed because: ${validationError}.`,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    })
+Produce valid, complete JSON matching the lesson schema for "${question}" at learningLevel "${learningLevel}". The lesson must contain exactly 3 scenes. Include accurate beginner, intermediate and advanced levelVariants for each scene. Previous attempt failed because: ${validationError}.`
   );
-
-  const repairedText = (repairResp.text ?? '').trim();
-  const repairedParsed = safeParseJson(repairedText);
-  if (!repairedParsed.ok) {
-    throw new Error('AI response could not be parsed as valid lesson JSON. Please try again.');
+  const repaired = safeParseJson(repairedText);
+  if (!repaired.ok) {
+    throw new Error('Groq response could not be parsed as valid lesson JSON.');
   }
-  const recheck = validateAndNormalizeLesson(repairedParsed.data, question, 'ai', learningLevel);
+  const recheck = validateGroqLesson(repaired.data, question, learningLevel);
   if (!recheck.valid) {
-    throw new Error(`Unable to construct a valid visual lesson: ${recheck.reason}`);
+    throw new Error(`Groq could not construct a valid visual lesson: ${recheck.reason}`);
   }
   return recheck.lesson;
+}
+
+interface GroqFailure {
+  status: number;
+  code: string;
+  error: string;
+  retryAfter?: string | null;
+}
+
+function getGroqErrorCategory(error: APIError): 'context' | 'json' | 'model' | 'request' {
+  const details = `${error.message} ${JSON.stringify(error.error ?? {})}`.toLowerCase();
+  if (/context|prompt.{0,20}too long|token limit|max.{0,20}tokens/.test(details)) {
+    return 'context';
+  }
+  if (/json|response.?format/.test(details)) return 'json';
+  if (/model|not found|does not exist/.test(details)) return 'model';
+  return 'request';
+}
+
+function getGroqFailure(
+  error: unknown,
+  feature: 'lesson' | 'follow-up answer'
+): GroqFailure {
+  if (
+    error instanceof Error &&
+    /Groq returned|Groq could not construct|Lesson must contain/.test(error.message)
+  ) {
+    return {
+      status: 502,
+      code: 'GROQ_INVALID_OUTPUT',
+      error: `Groq returned a ${feature} that did not match the required format. Please try again.`,
+    };
+  }
+  if (error instanceof APIConnectionError) {
+    return {
+      status: 502,
+      code: 'GROQ_CONNECTION_FAILED',
+      error: `Could not connect to Groq to generate a ${feature}. Check the server's internet connection and try again.`,
+    };
+  }
+  if (error instanceof APIError) {
+    const retryAfter = error.headers?.get('retry-after');
+    const category = getGroqErrorCategory(error);
+    console.warn(`Groq API request failed (HTTP ${error.status ?? 'unknown'}, ${category}).`);
+    if (error.status === 429) {
+      return {
+        status: 429,
+        code: 'GROQ_RATE_LIMIT',
+        error: 'Groq is temporarily limiting requests for this account or model. Please retry after the provider limit resets.',
+        retryAfter,
+      };
+    }
+    if (error.status === 401 || error.status === 403) {
+      return {
+        status: 503,
+        code: 'GROQ_AUTHENTICATION_FAILED',
+        error: 'Groq rejected the server credentials. Check the GROQ_API_KEY secret.',
+      };
+    }
+    if (error.status === 404 || category === 'model') {
+      return {
+        status: 502,
+        code: 'GROQ_MODEL_CONFIGURATION',
+        error: 'Groq rejected the model request. Check that GROQ_MODEL names a model available to this account for chat completions.',
+      };
+    }
+    if (category === 'context') {
+      return {
+        status: 502,
+        code: 'GROQ_CONTEXT_LIMIT',
+        error: 'The lesson request is too large for the configured Groq model. Choose a model with a larger context window.',
+      };
+    }
+    if (category === 'json') {
+      return {
+        status: 502,
+        code: 'GROQ_JSON_MODE_UNAVAILABLE',
+        error: 'The configured Groq model could not return JSON for this request. Choose a model that supports JSON-mode chat completions.',
+      };
+    }
+    if (error.status === 400 || error.status === 422) {
+      return {
+        status: 502,
+        code: 'GROQ_REQUEST_REJECTED',
+        error: 'Groq rejected the generation request. Check GROQ_MODEL and confirm it supports chat completions.',
+      };
+    }
+    if (error.status !== undefined && error.status >= 500) {
+      return {
+        status: 503,
+        code: 'GROQ_SERVICE_UNAVAILABLE',
+        error: `Groq is temporarily unavailable while generating a ${feature}. Please retry shortly.`,
+        retryAfter,
+      };
+    }
+  }
+  return {
+    status: 502,
+    code: 'GROQ_GENERATION_FAILED',
+    error: `Groq could not generate a valid ${feature}. Please try again.`,
+  };
 }
 
 async function startServer() {
@@ -571,7 +761,67 @@ async function startServer() {
   }
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, aiConfigured: Boolean(getGeminiClient()) });
+    res.json({ ok: true, aiConfigured: Boolean(getGroqClient() && getGroqModel()) });
+  });
+
+  app.post('/api/shares', (req, res) => {
+    const lesson = req.body?.lesson as LessonPlan | undefined;
+    const visibility = req.body?.visibility;
+    if (
+      !lesson ||
+      typeof lesson !== 'object' ||
+      typeof lesson.title !== 'string' ||
+      !Array.isArray(lesson.scenes)
+    ) {
+      res.status(400).json({ error: 'A valid lesson is required to create a share.' });
+      return;
+    }
+    if (visibility !== 'public' && visibility !== 'unlisted' && visibility !== 'private') {
+      res.status(400).json({ error: 'Visibility must be public, unlisted or private.' });
+      return;
+    }
+
+    const id = randomBytes(9).toString('base64url');
+    const ownerToken = randomBytes(24).toString('base64url');
+    const now = new Date().toISOString();
+    const record: SharedLessonRecord = {
+      id,
+      ownerToken,
+      visibility,
+      lesson,
+      createdAt: now,
+      updatedAt: now,
+    };
+    sharedLessons.set(id, record);
+    persistSharedLessons();
+    res.status(201).json({
+      id,
+      visibility,
+      ownerToken,
+      lesson,
+    });
+  });
+
+  app.get('/api/shares/:id', (req, res) => {
+    const record = sharedLessons.get(req.params.id);
+    if (!record) {
+      res.status(404).json({ error: 'Shared lesson not found.' });
+      return;
+    }
+    if (record.visibility === 'private') {
+      const suppliedToken =
+        typeof req.query.ownerToken === 'string' ? req.query.ownerToken : '';
+      if (!suppliedToken || suppliedToken !== record.ownerToken) {
+        res.status(403).json({ error: 'This lesson is private.' });
+        return;
+      }
+    }
+    res.json({
+      id: record.id,
+      visibility: record.visibility,
+      lesson: record.lesson,
+      createdAt: record.createdAt,
+    });
   });
 
   app.get('/api/speech/status', async (_req, res) => {
@@ -581,8 +831,123 @@ async function startServer() {
       engine: 'HeadTTS',
       message: available
         ? 'The HeadTTS inference server is reachable.'
-        : 'The HeadTTS inference server is unavailable; browser speech can be used instead.',
+        : 'The HeadTTS inference server is unavailable; lesson narration cannot play until it is restored.',
     });
+  });
+
+  app.post('/api/speech/synthesize-stream', async (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const voice = typeof req.body?.voice === 'string' ? req.body.voice : DEFAULT_HEADTTS_VOICE;
+    if (!text || text.length > MAX_NARRATION_LENGTH) {
+      res.status(text ? 413 : 400).json({
+        code: text ? 'NARRATION_TOO_LONG' : 'INVALID_NARRATION',
+        error: text
+          ? `Narration must be no longer than ${MAX_NARRATION_LENGTH} characters.`
+          : 'Narration text is required.',
+      });
+      return;
+    }
+    if (!ALLOWED_HEADTTS_VOICES.has(voice)) {
+      res.status(400).json({ code: 'INVALID_VOICE', error: 'Choose a supported HeadTTS English voice.' });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    try {
+      if (!(await probeHeadTTSServer())) {
+        res.write(`event: error\ndata: ${JSON.stringify({ code: 'HEADTTS_UNAVAILABLE', error: 'The HeadTTS inference server is unavailable.' })}\n\n`);
+        res.end();
+        return;
+      }
+      await ensureHeadTTSVoice(voice);
+
+      const chunks = splitNarrationForStreaming(text);
+      console.log(`Starting streamed narration: ${chunks.length} chunk(s)`);
+      for (let index = 0; index < chunks.length; index += 1) {
+        if (req.destroyed) break;
+        const input = chunks[index];
+        const cacheKey = `${voice}:${input}`;
+        const cached = speechAudioCache.get(cacheKey);
+        let segment:
+          | { audio: string; words: string[]; wtimes: number[]; wdurations: number[] }
+          | undefined;
+        if (cached && cached.expiresAt > Date.now()) {
+          segment = cached.segment;
+        } else {
+          const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              input,
+              voice,
+              language: 'en-us',
+              speed: 0.9,
+              audioEncoding: 'wav',
+            }),
+            signal: AbortSignal.timeout(180_000),
+          });
+          const result = (await response.json()) as {
+            audio?: unknown;
+            words?: unknown;
+            wtimes?: unknown;
+            wdurations?: unknown;
+            error?: unknown;
+          };
+          if (!response.ok || result.error || typeof result.audio !== 'string') {
+            throw new Error(
+              typeof result.error === 'string'
+                ? result.error
+                : `HeadTTS returned HTTP ${response.status}.`
+            );
+          }
+          segment = {
+            audio: result.audio,
+            words: Array.isArray(result.words)
+              ? result.words.filter((word): word is string => typeof word === 'string')
+              : [],
+            wtimes: Array.isArray(result.wtimes)
+              ? result.wtimes.filter((time): time is number => typeof time === 'number')
+              : [],
+            wdurations: Array.isArray(result.wdurations)
+              ? result.wdurations.filter((duration): duration is number => typeof duration === 'number')
+              : [],
+          };
+          console.log(`Streamed segment generated: ${segment.audio.length} base64 chars`);
+          speechAudioCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, segment });
+          if (speechAudioCache.size > 500) {
+            const now = Date.now();
+            for (const [key, value] of speechAudioCache) {
+              if (value.expiresAt <= now) speechAudioCache.delete(key);
+            }
+          }
+        }
+
+        if (segment) {
+          res.write(
+            `event: segment\ndata: ${JSON.stringify({
+              index,
+              text: input,
+              ...segment,
+            })}\n\n`
+          );
+        }
+      }
+      res.write(`event: done\ndata: ${JSON.stringify({ chunks: chunks.length })}\n\n`);
+      res.end();
+    } catch (error: unknown) {
+      res.write(
+        `event: error\ndata: ${JSON.stringify({
+          code: 'HEADTTS_SYNTHESIS_FAILED',
+          error: error instanceof Error ? error.message : 'HeadTTS could not generate narration.',
+        })}\n\n`
+      );
+      res.end();
+    }
   });
 
   app.post('/api/speech/synthesize', async (req, res) => {
@@ -674,7 +1039,7 @@ async function startServer() {
           throw new SpeechServiceError(
             timedOut ? 'HEADTTS_TIMEOUT' : 'HEADTTS_UNAVAILABLE',
             timedOut
-              ? 'HeadTTS timed out. On first use, the CPU model may still be downloading or initializing; check Hugging Face access and the inference-server logs.'
+              ? 'HeadTTS exceeded its 180-second generation limit. Check model readiness, inference-server logs and available CPU.'
               : `Could not connect to the HeadTTS inference server: ${error instanceof Error ? error.message : String(error)}`
           );
         });
@@ -766,39 +1131,57 @@ async function startServer() {
       return;
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    const cacheKey = [
+      question.replace(/\s+/g, ' ').toLowerCase(),
+      subject,
+      learningLevel,
+      insight?.country ?? '',
+      insight?.region ?? '',
+    ].join('|');
+    const cachedLesson = lessonGenerationCache.get(cacheKey);
+    if (cachedLesson && cachedLesson.expiresAt > Date.now()) {
+      res.json({ lesson: cachedLesson.lesson, learnerInsight: cachedLesson.learnerInsight });
+      return;
+    }
+
+    const ai = getGroqClient();
+    const model = getGroqModel();
+    if (!ai || !model) {
       res.status(503).json({
-        error:
-          'Gemini API key is not configured in the server environment. You can still explore all built-in interactive sample lessons.',
-        code: 'API_KEY_MISSING',
+        error: 'Groq is not configured. Set GROQ_API_KEY and GROQ_MODEL in the server environment.',
+        code: 'GROQ_CONFIG_MISSING',
       });
       return;
     }
 
+    let lessonPromise = lessonGenerationInFlight.get(cacheKey);
+    if (!lessonPromise) {
+      lessonPromise = generateLessonWithGroq(ai, model, question, subject, learningLevel, insight);
+      lessonGenerationInFlight.set(cacheKey, lessonPromise);
+    }
+
     try {
-      const lesson = await generateLessonWithGemini(ai, question, subject, learningLevel, insight);
+      const lesson = await lessonPromise;
+      lessonGenerationCache.set(cacheKey, {
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        lesson,
+        learnerInsight: insight,
+      });
+      if (lessonGenerationCache.size > 300) {
+        const now = Date.now();
+        for (const [key, value] of lessonGenerationCache) {
+          if (value.expiresAt <= now) lessonGenerationCache.delete(key);
+        }
+      }
       res.json({ lesson, learnerInsight: insight });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to generate visual lesson.';
-      const status =
-        message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
-          ? 429
-          : message.includes('503') || message.includes('UNAVAILABLE')
-          ? 503
-          : message.includes('403') || message.includes('API_KEY')
-          ? 403
-          : 500;
-      res.status(status).json({
-        error:
-          status === 429
-            ? 'AI rate limit reached. Please wait a moment and try again, or try a built-in sample lesson.'
-            : status === 503
-            ? 'The AI service is experiencing temporary high demand. Please retry in a few seconds, or open a built-in sample lesson.'
-            : status === 403
-            ? 'Gemini API key permission error. Please check your key in Settings > Secrets.'
-            : `Could not generate lesson: ${message}`,
-      });
+      const failure = getGroqFailure(err, 'lesson');
+      if (failure.retryAfter) res.setHeader('Retry-After', failure.retryAfter);
+      res.status(failure.status).json({ code: failure.code, error: failure.error });
+    } finally {
+      if (lessonGenerationInFlight.get(cacheKey) === lessonPromise) {
+        lessonGenerationInFlight.delete(cacheKey);
+      }
     }
   });
 
@@ -813,11 +1196,12 @@ async function startServer() {
       return;
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    const ai = getGroqClient();
+    const model = getGroqModel();
+    if (!ai || !model) {
       res.status(503).json({
-        error: 'Gemini API key is not configured for live follow-up answers.',
-        code: 'API_KEY_MISSING',
+        error: 'Groq is not configured. Set GROQ_API_KEY and GROQ_MODEL in the server environment.',
+        code: 'GROQ_CONFIG_MISSING',
       });
       return;
     }
@@ -844,40 +1228,27 @@ Respond accurately, clearly, and encouragingly in 2-4 plain sentences tailored t
 Teach like a patient human tutor: begin from familiar context when useful, explain the mechanism step by step, use one accurate analogy for difficult ideas, emphasize the key insight, and avoid textbook or news-anchor phrasing.
 Use natural pauses and level-appropriate language. Never read instructions or system prompts aloud. Do not invent facts, and do not force role-play or African examples into technical topics where they are not natural.
 Also decide if generating a dedicated visual animation for this follow-up question would be genuinely helpful (canVisualize: true/false) and provide a concise suggestedVisualQuestion if true.`;
-
-      const resp = await withRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
-          contents: prompt,
-          config: {
-            systemInstruction:
-              'You are VisualLearn’s patient human tutor. Be scientifically and historically accurate, curious, conversational, and level-aware. Use real examples naturally, explain mechanisms and why they matter, synchronize verbal explanations with the active scene, and avoid invented facts, childish exaggeration, rigid textbook language, or reading developer instructions aloud.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                answer: { type: Type.STRING },
-                canVisualize: { type: Type.BOOLEAN },
-                suggestedVisualQuestion: { type: Type.STRING },
-              },
-              required: ['answer', 'canVisualize'],
-            },
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
-        })
-      );
-
-      const parsedFollowUp = safeParseJson((resp.text ?? '{}').trim());
-      const data = (parsedFollowUp.ok ? parsedFollowUp.data : {}) as Record<string, unknown>;
+      const systemInstruction =
+        'You are VisualLearn’s patient human tutor. Be scientifically and historically accurate, curious, conversational, and level-aware. Use real examples naturally, explain mechanisms and why they matter, synchronize verbal explanations with the active scene, and avoid invented facts, childish exaggeration, rigid textbook language, or reading developer instructions aloud. Return only a JSON object with answer (string), canVisualize (boolean), and optional suggestedVisualQuestion (string).';
+      const responseText = await generateGroqJson(ai, model, systemInstruction, prompt);
+      const parsedFollowUp = safeParseJson(responseText);
+      if (!parsedFollowUp.ok || !parsedFollowUp.data || typeof parsedFollowUp.data !== 'object') {
+        throw new Error('Groq returned invalid follow-up JSON.');
+      }
+      const data = parsedFollowUp.data as Record<string, unknown>;
+      if (typeof data.answer !== 'string' || typeof data.canVisualize !== 'boolean') {
+        throw new Error('Groq returned incomplete follow-up data.');
+      }
       res.json({
-        answer: typeof data.answer === 'string' ? data.answer : 'Here is a helpful clarification.',
-        canVisualize: Boolean(data.canVisualize),
+        answer: data.answer,
+        canVisualize: data.canVisualize,
         suggestedVisualQuestion:
           typeof data.suggestedVisualQuestion === 'string' ? data.suggestedVisualQuestion : undefined,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to answer follow-up question.';
-      res.status(500).json({ error: message });
+      const failure = getGroqFailure(err, 'follow-up answer');
+      if (failure.retryAfter) res.setHeader('Retry-After', failure.retryAfter);
+      res.status(failure.status).json({ code: failure.code, error: failure.error });
     }
   });
 
@@ -988,6 +1359,42 @@ Also decide if generating a dedicated visual animation for this follow-up questi
   });
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`VisualLearn server listening on http://localhost:${port}`);
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const readyDeadline = Date.now() + 60_000;
+          while (!(await probeHeadTTSServer())) {
+            if (Date.now() >= readyDeadline) {
+              console.warn('HeadTTS prewarm deferred: inference server did not become ready.');
+              return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          }
+          await ensureHeadTTSVoice(DEFAULT_HEADTTS_VOICE);
+          const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              input: 'Ready.',
+              voice: DEFAULT_HEADTTS_VOICE,
+              language: 'en-us',
+              speed: 0.9,
+              audioEncoding: 'wav',
+            }),
+            signal: AbortSignal.timeout(180_000),
+          });
+          if (!response.ok) {
+            throw new Error(`HeadTTS prewarm returned HTTP ${response.status}.`);
+          }
+          console.log('HeadTTS model and default voice prewarmed.');
+        } catch (error) {
+          console.warn(
+            'HeadTTS prewarm deferred:',
+            error instanceof Error ? error.message : String(error)
+          );
+        }
+      })();
+    }, 2_000);
   });
 }
 

@@ -23,6 +23,7 @@ interface AnimationCanvasProps {
   isPlaying: boolean;
   progress: number; // 0..1
   playbackSpeed: number;
+  audioElement: HTMLAudioElement | null;
   interactiveParams: Record<string, number>;
   selectedRegionId: string | null;
   onSelectRegion: (region: { id: string; label: string; detail: string } | null) => void;
@@ -34,6 +35,7 @@ export const AnimationCanvas: React.FC<AnimationCanvasProps> = ({
   isPlaying,
   progress,
   playbackSpeed,
+  audioElement,
   interactiveParams,
   selectedRegionId,
   onSelectRegion,
@@ -47,13 +49,16 @@ export const AnimationCanvas: React.FC<AnimationCanvasProps> = ({
   const particlesRef = useRef<{ sceneId: string; width: number; height: number; list: SimParticle[] } | null>(null);
   const hitRegionsRef = useRef<HitRegion[]>([]);
   const timeRef = useRef<number>(0);
+  const previousMediaTimeRef = useRef(0);
+  const previousFrameTimeRef = useRef(performance.now());
 
-  // Keep latest props in refs so rAF loop runs smoothly without re-binding on every progress tick
+  // Keep latest props in refs so the renderer reads the media clock without restarting its loop.
   const latestRef = useRef({
     scene,
     isPlaying,
     progress,
     playbackSpeed,
+    audioElement,
     interactiveParams,
     selectedRegionId,
     size,
@@ -63,6 +68,7 @@ export const AnimationCanvas: React.FC<AnimationCanvasProps> = ({
     isPlaying,
     progress,
     playbackSpeed,
+    audioElement,
     interactiveParams,
     selectedRegionId,
     size,
@@ -84,24 +90,42 @@ export const AnimationCanvas: React.FC<AnimationCanvasProps> = ({
 
   useEffect(() => {
     let rafId = 0;
-    let lastTs = performance.now();
 
     const frame = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
-      lastTs = now;
-
+      const frameDelta = Math.min(0.05, Math.max(0, (now - previousFrameTimeRef.current) / 1000));
+      previousFrameTimeRef.current = now;
       const {
         scene: curScene,
-        isPlaying: playing,
-        progress: curProgress,
-        playbackSpeed: spd,
+        isPlaying: fallbackPlaying,
+        progress: fallbackProgress,
+        playbackSpeed: fallbackSpeed,
+        audioElement: audio,
         interactiveParams: params,
         selectedRegionId: selId,
         size: dims,
       } = latestRef.current;
 
-      if (playing) {
-        timeRef.current += dt * spd;
+      const mediaTime = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const playing = audio
+        ? !audio.paused && !audio.ended
+        : fallbackPlaying;
+      const curProgress =
+        audio && Number.isFinite(audio.duration) && audio.duration > 0
+          ? Math.max(0, Math.min(1, mediaTime / audio.duration))
+          : fallbackProgress;
+      const mediaDelta = Math.max(0, mediaTime - previousMediaTimeRef.current);
+      const simulationDelta = audio
+        ? playing
+          ? Math.min(0.05, mediaDelta)
+          : 0
+        : playing
+          ? frameDelta * fallbackSpeed
+          : 0;
+      previousMediaTimeRef.current = mediaTime;
+      if (audio) {
+        timeRef.current = mediaTime;
+      } else if (playing) {
+        timeRef.current += frameDelta * fallbackSpeed;
       }
 
       const canvas = canvasRef.current;
@@ -151,7 +175,7 @@ export const AnimationCanvas: React.FC<AnimationCanvasProps> = ({
               curScene.particles,
               params,
               t,
-              dt * spd,
+              simulationDelta,
               particlesRef.current.list,
               playing
             );

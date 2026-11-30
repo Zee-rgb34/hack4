@@ -165,7 +165,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       {/* AI-Generated Topic Starters */}
       {filteredTopics.length > 0 && (
         <section className="space-y-4">
-          <h2 className="text-xl font-bold text-slate-900">Generate With Gemini AI</h2>
+          <h2 className="text-xl font-bold text-slate-900">Generate With Groq AI</h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {filteredTopics.map((topic) => (
               <button

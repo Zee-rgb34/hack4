@@ -14,6 +14,14 @@ export interface LocalSpeechProgress {
 export interface GeneratedLocalSpeech {
   audio: Blob;
   wordTimings: SpeechWordTiming[];
+  timingSource: 'headtts' | 'estimated';
+}
+
+export interface GeneratedSpeechSegment {
+  index: number;
+  text: string;
+  audio: Blob;
+  wordTimings: SpeechWordTiming[];
 }
 
 export type LocalSpeechErrorKind =
@@ -200,8 +208,59 @@ function decodeWav(base64Audio: string): WavSegment {
   return { data: audioData, channels, sampleRate, bitsPerSample };
 }
 
+function wavSegmentToBlob(segment: WavSegment): Blob {
+  const blockAlign = segment.channels * (segment.bitsPerSample / 8);
+  const output = new ArrayBuffer(44 + segment.data.length);
+  const view = new DataView(output);
+  const writeString = (offset: number, value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      view.setUint8(offset + index, value.charCodeAt(index));
+    }
+  };
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + segment.data.length, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, segment.channels, true);
+  view.setUint32(24, segment.sampleRate, true);
+  view.setUint32(28, segment.sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, segment.bitsPerSample, true);
+  writeString(36, 'data');
+  view.setUint32(40, segment.data.length, true);
+  new Uint8Array(output, 44).set(segment.data);
+  return new Blob([output], { type: 'audio/wav' });
+}
+
 function normalizeWord(word: string): string {
   return word.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function estimateWordTimings(text: string, duration: number): SpeechWordTiming[] {
+  const tokens = [...text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)];
+  if (tokens.length === 0 || !Number.isFinite(duration) || duration <= 0) return [];
+
+  const weights = tokens.map((token) =>
+    Math.max(1, (token[0].toLowerCase().match(/[aeiouy]+/g) ?? []).length)
+  );
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  const gap = tokens.length > 1 ? (duration * 0.08) / (tokens.length - 1) : 0;
+  const spokenDuration = duration - gap * (tokens.length - 1);
+  let cursor = 0;
+
+  return tokens.map((token, index) => {
+    const start = cursor;
+    const end = start + (spokenDuration * weights[index]) / totalWeight;
+    cursor = end + gap;
+    return {
+      charStart: token.index,
+      charEnd: token.index + token[0].length,
+      start,
+      end,
+    };
+  });
 }
 
 function combineWavSegments(segments: HeadTTSSegment[], text: string): GeneratedLocalSpeech {
@@ -299,9 +358,16 @@ function combineWavSegments(segments: HeadTTSSegment[], text: string): Generated
     }
   }
 
+  const duration = audioDataLength / (first.sampleRate * blockAlign);
+  const hasCompleteWordTimings =
+    wordTimings.length === narrationTokens.length &&
+    narrationTokens.every((token, index) => wordTimings[index]?.charStart === token.index);
   return {
     audio: new Blob([output], { type: 'audio/wav' }),
-    wordTimings,
+    wordTimings: hasCompleteWordTimings
+      ? wordTimings
+      : estimateWordTimings(text, duration),
+    timingSource: hasCompleteWordTimings ? 'headtts' : 'estimated',
   };
 }
 
@@ -334,4 +400,115 @@ export function synthesizeLocalSpeech(
     }
   );
   return task;
+}
+
+export async function synthesizeLocalSpeechStream(
+  text: string,
+  voice: string,
+  onSegment: (segment: GeneratedSpeechSegment) => void,
+  onDone?: () => void
+): Promise<void> {
+  const response = await fetch('/api/speech/synthesize-stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, voice }),
+  });
+  if (!response.ok) {
+    let payload: HeadTTSResponse | null = null;
+    try {
+      payload = (await response.json()) as HeadTTSResponse;
+    } catch {
+      payload = null;
+    }
+    throw payload
+      ? errorFromResponse(payload, response.status)
+      : new LocalSpeechError('server-unavailable', 'Could not start streaming narration.');
+  }
+  if (!response.body) {
+    throw new LocalSpeechError('invalid-response', 'The narration stream is not supported.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let charCursor = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    const events = buffer.split('\n\n');
+    buffer = events.pop() ?? '';
+
+    for (const eventBlock of events) {
+      let eventName = 'message';
+      let data = '';
+      for (const line of eventBlock.split('\n')) {
+        if (line.startsWith('event: ')) eventName = line.slice(7);
+        if (line.startsWith('data: ')) data += line.slice(6);
+      }
+      if (!data) continue;
+
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(data) as Record<string, unknown>;
+      } catch {
+        throw new LocalSpeechError('invalid-response', 'The narration stream returned invalid data.');
+      }
+
+      if (eventName === 'error') {
+        throw new LocalSpeechError(
+          'synthesis',
+          typeof payload.error === 'string' ? payload.error : 'HeadTTS could not synthesize this narration.'
+        );
+      }
+      if (eventName === 'done') {
+        onDone?.();
+        continue;
+      }
+      if (eventName !== 'segment') continue;
+
+      const index = typeof payload.index === 'number' ? payload.index : 0;
+      const segmentText = typeof payload.text === 'string' ? payload.text : '';
+      const base64 = typeof payload.audio === 'string' ? payload.audio : '';
+      if (!base64) continue;
+      const decoded = decodeWav(base64);
+      const blob = wavSegmentToBlob(decoded);
+      const segmentWordTimings: SpeechWordTiming[] = [];
+      const relativeStart = charCursor + Math.max(0, text.indexOf(segmentText, charCursor));
+      charCursor = Math.max(charCursor, relativeStart + segmentText.length);
+      const normalizedSegmentWords = Array.isArray(payload.words)
+        ? payload.words.filter((word): word is string => typeof word === 'string')
+        : [];
+      const starts = Array.isArray(payload.wtimes)
+        ? payload.wtimes.filter((time): time is number => typeof time === 'number')
+        : [];
+      const durations = Array.isArray(payload.wdurations)
+        ? payload.wdurations.filter((duration): duration is number => typeof duration === 'number')
+        : [];
+      const segmentTokens = [...segmentText.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)];
+
+      for (let wordIndex = 0; wordIndex < normalizedSegmentWords.length; wordIndex += 1) {
+        const target = normalizeWord(normalizedSegmentWords[wordIndex]);
+        const token = segmentTokens.find((candidate) => normalizeWord(candidate[0]) === target);
+        if (!token) continue;
+        if (typeof starts[wordIndex] !== 'number' || typeof durations[wordIndex] !== 'number') continue;
+        segmentWordTimings.push({
+          charStart: relativeStart + token.index,
+          charEnd: relativeStart + token.index + token[0].length,
+          start: starts[wordIndex] / 1000,
+          end: (starts[wordIndex] + durations[wordIndex]) / 1000,
+        });
+      }
+
+      onSegment({
+        index,
+        text: segmentText,
+        audio: blob,
+        wordTimings: segmentWordTimings,
+      });
+    }
+
+    if (done) break;
+  }
+  onDone?.();
 }

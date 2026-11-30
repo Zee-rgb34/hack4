@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowRight,
   Atom,
@@ -18,8 +18,8 @@ import {
 } from 'lucide-react';
 import { LEARNING_LEVELS, getLearningLevelMeta } from '../constants/learningLevels.ts';
 import { SAMPLE_LESSONS } from '../data/sampleLessons.ts';
-import { AnimationCanvas } from '../engine/AnimationCanvas.tsx';
 import type { CountryOption, LearningLevel, LessonPlan, SubjectCategory } from '../types/lesson.ts';
+import { LandingCanvasPreview } from './LandingCanvasPreview.tsx';
 
 interface LandingPageProps {
   question: string;
@@ -34,6 +34,7 @@ interface LandingPageProps {
   country: string;
   region: string;
   countries: CountryOption[];
+  onCountryFocus: () => void;
   onCountryChange: (c: string) => void;
   onRegionChange: (r: string) => void;
   onGenerate: (q: string, subj: SubjectCategory, lvl?: LearningLevel) => void;
@@ -122,6 +123,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   country,
   region,
   countries,
+  onCountryFocus,
   onCountryChange,
   onRegionChange,
   onGenerate,
@@ -130,23 +132,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 }) => {
   const previewSamples = [SAMPLE_LESSONS[0], SAMPLE_LESSONS[3], SAMPLE_LESSONS[4]];
   const [previewIdx, setPreviewIdx] = useState(0);
-  const [previewProgress, setPreviewProgress] = useState(0);
 
   const activePreviewLesson = previewSamples[previewIdx] ?? SAMPLE_LESSONS[0];
   const activePreviewScene = activePreviewLesson.scenes[0];
-
-  useEffect(() => {
-    let rafId = 0;
-    let last = performance.now();
-    const tick = (now: number) => {
-      const dt = (now - last) / 1000;
-      last = now;
-      setPreviewProgress((p) => (p + dt / 8) % 1);
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [previewIdx]);
 
   const handlePromptClick = (item: (typeof EXAMPLE_PROMPTS)[number]) => {
     onQuestionChange(item.label);
@@ -228,6 +216,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       id="country-input"
                       list="country-options"
                       value={country}
+                      onFocus={onCountryFocus}
                       onChange={(e) => onCountryChange(e.target.value)}
                       autoComplete="off"
                       placeholder="Start typing, e.g. Malawi"
@@ -338,13 +327,26 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 {errorMsg && (
                   <div className="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <span>{errorMsg}</span>
-                    <button
-                      type="button"
-                      onClick={onExploreSamples}
-                      className="font-semibold text-indigo-800 hover:underline whitespace-nowrap text-left cursor-pointer"
-                    >
-                      Open Sample Lessons
-                    </button>
+                    <div className="flex items-center gap-3">
+                      {/temporarily|rate limit|could not connect to Groq|did not match the required format/i.test(
+                        errorMsg
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={() => onGenerate(question, subject, learningLevel)}
+                          className="font-semibold text-indigo-800 hover:underline whitespace-nowrap text-left cursor-pointer"
+                        >
+                          Try Again
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onExploreSamples}
+                        className="font-semibold text-indigo-800 hover:underline whitespace-nowrap text-left cursor-pointer"
+                      >
+                        Open Sample Lessons
+                      </button>
+                    </div>
                   </div>
                 )}
               </form>
@@ -390,15 +392,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               </div>
 
               <div className="h-[290px] sm:h-[330px] lg:flex-1 min-h-[280px]">
-                <AnimationCanvas
-                  scene={activePreviewScene}
-                  isPlaying={true}
-                  progress={previewProgress}
-                  playbackSpeed={1}
-                  interactiveParams={{}}
-                  selectedRegionId={null}
-                  onSelectRegion={() => {}}
-                />
+                <LandingCanvasPreview scene={activePreviewScene} />
               </div>
 
               <div className="p-3 bg-slate-950/80 border-t border-slate-800 flex items-center gap-1.5 overflow-x-auto">
@@ -408,7 +402,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     type="button"
                     onClick={() => {
                       setPreviewIdx(idx);
-                      setPreviewProgress(0);
                     }}
                     className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       previewIdx === idx
@@ -453,7 +446,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
             <h3 className="text-lg font-bold text-slate-900">Scene-by-Scene Visual Plan</h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Gemini identifies the subject and learning objective, breaks the explanation into
+              Groq identifies the subject and learning objective, breaks the explanation into
               logical scenes, and selects accurate visual components.
             </p>
           </div>

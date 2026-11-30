@@ -13,3 +13,20 @@ export const HEADTTS_VOICES = [
 export type HeadTTSVoiceId = (typeof HEADTTS_VOICES)[number]['id'];
 
 export const DEFAULT_HEADTTS_VOICE: HeadTTSVoiceId = 'af_bella';
+
+export interface BrowserAfricanVoiceRegion {
+  code: string;
+  label: string;
+  match: string[];
+}
+
+export const AFRICAN_VOICE_REGIONS: BrowserAfricanVoiceRegion[] = [
+  { code: 'MW', label: 'Malawi', match: ['en-MW', 'malawi'] },
+  { code: 'ZA', label: 'South Africa', match: ['en-ZA', 'south africa'] },
+  { code: 'NG', label: 'Nigeria', match: ['en-NG', 'nigeria', 'nigerian'] },
+  { code: 'KE', label: 'Kenya', match: ['en-KE', 'kenya', 'kenyan'] },
+  { code: 'GH', label: 'Ghana', match: ['en-GH', 'ghana', 'ghanaian'] },
+  { code: 'UG', label: 'Uganda', match: ['en-UG', 'uganda', 'ugandan'] },
+  { code: 'TZ', label: 'Tanzania', match: ['en-TZ', 'sw-TZ', 'tanzania', 'tanzanian'] },
+  { code: 'ZW', label: 'Zimbabwe', match: ['en-ZW', 'zimbabwe', 'zimbabwean'] },
+];

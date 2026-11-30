@@ -1,12 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import { AboutView } from './components/AboutView.tsx';
-import { ExploreView } from './components/ExploreView.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
-import { LessonWorkspace } from './components/LessonWorkspace.tsx';
-import { MyLessonsView } from './components/MyLessonsView.tsx';
 import { Navbar, type NavTab } from './components/Navbar.tsx';
-import { ShareExportView } from './components/ShareExportView.tsx';
 import { SAMPLE_LESSONS } from './data/sampleLessons.ts';
 import {
   getSavedLessons,
@@ -15,6 +10,22 @@ import {
 } from './services/lessonStorage.ts';
 import type { CountryOption, LearnerContext, LearningLevel, LessonPlan, SubjectCategory } from './types/lesson.ts';
 import { validateAndNormalizeLesson } from './utils/lessonValidator.ts';
+
+const AboutView = lazy(() =>
+  import('./components/AboutView.tsx').then((module) => ({ default: module.AboutView }))
+);
+const ExploreView = lazy(() =>
+  import('./components/ExploreView.tsx').then((module) => ({ default: module.ExploreView }))
+);
+const LessonWorkspace = lazy(() =>
+  import('./components/LessonWorkspace.tsx').then((module) => ({ default: module.LessonWorkspace }))
+);
+const MyLessonsView = lazy(() =>
+  import('./components/MyLessonsView.tsx').then((module) => ({ default: module.MyLessonsView }))
+);
+const ShareExportView = lazy(() =>
+  import('./components/ShareExportView.tsx').then((module) => ({ default: module.ShareExportView }))
+);
 
 const LOADING_MESSAGES = [
   'Analyzing your question and educational subject...',
@@ -48,11 +59,42 @@ export default function App() {
 
   const questionInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => {
-    fetch('/api/countries')
+  const countriesRequestRef = useRef<Promise<void> | null>(null);
+  const generationInProgressRef = useRef(false);
+  const loadCountries = () => {
+    if (countriesRequestRef.current) return;
+    countriesRequestRef.current = fetch('/api/countries')
       .then((r) => r.json())
       .then((d) => setCountries(Array.isArray(d.countries) ? d.countries : []))
       .catch(() => setCountries([]));
+  };
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const shareId = params.get('lesson');
+    if (!shareId) return;
+    const ownerToken = params.get('owner') ?? '';
+    const controller = new AbortController();
+    void fetch(
+      `/api/shares/${encodeURIComponent(shareId)}${ownerToken ? `?ownerToken=${encodeURIComponent(ownerToken)}` : ''}`,
+      { signal: controller.signal }
+    )
+      .then(async (response) => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Could not open the shared lesson.');
+        const check = validateAndNormalizeLesson(data.lesson, data.lesson.question ?? '', 'ai', data.lesson.learningLevel);
+        if (!check.valid) throw new Error(check.reason);
+        setActiveLesson(check.lesson);
+        setActiveTab('home');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setErrorMsg(error instanceof Error ? error.message : 'Could not open the shared lesson.');
+          setActiveTab('share');
+        }
+      });
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -72,7 +114,7 @@ export default function App() {
     lvl: LearningLevel = learningLevel
   ) => {
     const trimmed = q.trim();
-    if (trimmed.length < 3 || isGenerating) return;
+    if (trimmed.length < 3 || isGenerating || generationInProgressRef.current) return;
 
     const typedCountry = country.trim();
     if (
@@ -84,6 +126,26 @@ export default function App() {
       return;
     }
 
+    const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase();
+    const cachedLesson = savedLessons.find(
+      (lesson) =>
+        lesson.source === 'ai' &&
+        normalize(lesson.question) === normalize(trimmed) &&
+        lesson.learningLevel === lvl &&
+        (subj === 'Auto-detect' ||
+          normalize(lesson.detectedSubject) === normalize(subj)) &&
+        normalize(lesson.learnerContext?.country ?? '') === normalize(typedCountry) &&
+        normalize(lesson.learnerContext?.region ?? '') === normalize(region.trim())
+    );
+    if (cachedLesson) {
+      setErrorMsg(null);
+      setActiveTab('home');
+      setActiveLesson(cachedLesson);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    generationInProgressRef.current = true;
     setIsGenerating(true);
     setErrorMsg(null);
 
@@ -121,6 +183,7 @@ export default function App() {
         err instanceof Error ? err.message : 'Unable to reach the AI explanation service.'
       );
     } finally {
+      generationInProgressRef.current = false;
       setIsGenerating(false);
     }
   };
@@ -203,6 +266,29 @@ export default function App() {
       )}
 
       <main className="flex-1">
+        {activeLesson && errorMsg && (
+          <div
+            className="mx-auto mt-4 max-w-7xl rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex flex-wrap items-center justify-between gap-3"
+            role="alert"
+          >
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => handleGenerate(question, subject, learningLevel)}
+              className="font-semibold text-indigo-800 hover:underline cursor-pointer"
+            >
+              Try Again
+            </button>
+          </div>
+        )}
+        <Suspense
+          fallback={
+            <div className="min-h-64 flex items-center justify-center" role="status">
+              <Loader2 className="w-6 h-6 animate-spin text-indigo-800" />
+              <span className="sr-only">Loading lesson view</span>
+            </div>
+          }
+        >
         {activeLesson ? (
           <LessonWorkspace
             lesson={activeLesson}
@@ -229,6 +315,7 @@ export default function App() {
             country={country}
             region={region}
             countries={countries}
+            onCountryFocus={loadCountries}
             onCountryChange={setCountry}
             onRegionChange={setRegion}
             onGenerate={handleGenerate}
@@ -244,6 +331,7 @@ export default function App() {
               setQuestion(q);
               setSubject(subj);
               setLearningLevel(lvl);
+              setActiveTab('home');
               handleGenerate(q, subj, lvl);
             }}
           />
@@ -257,8 +345,9 @@ export default function App() {
         ) : activeTab === 'about' ? (
           <AboutView onStartAsking={handleAskQuestionAction} />
         ) : (
-          <ShareExportView />
+          <ShareExportView activeLesson={activeLesson} />
         )}
+        </Suspense>
       </main>
 
       <footer className="bg-white border-t border-slate-200 mt-12">

@@ -16,7 +16,7 @@ VisualLearn turns educational questions and classroom concepts into interactive,
    ```powershell
    npm install
    ```
-2. Copy `.env.example` to `.env`. Add a Gemini API key if you want to generate new AI lessons and use follow-up answers. Sample lessons and HeadTTS narration do not need a Gemini key.
+2. Copy `.env.example` to `.env`, then set `GROQ_API_KEY` and `GROQ_MODEL` to credentials and a chat-completion model available to your Groq account. These values are used only by the server. Sample lessons and HeadTTS narration do not require Groq credentials.
 3. Start the website and the local CPU HeadTTS server:
    ```powershell
    npm run dev
@@ -24,6 +24,8 @@ VisualLearn turns educational questions and classroom concepts into interactive,
 4. Open the URL printed by the server (usually `http://localhost:3000`). HeadTTS loads its model on first use; the initial narration can take longer and downloads model/voice files from Hugging Face.
 
 The combined command starts the app and HeadTTS as separate Node processes. To run only the inference server, use `npm run headtts`; to run the app with an already-running remote/private HeadTTS server, set `HEADTTS_SERVER_URL` and run `npm start`.
+
+AI lesson generation and follow-up answers use the official Groq SDK from the server. Set `GROQ_MODEL` to a chat-completion model available to your account. The server uses JSON mode when supported and validates or repairs responses against the existing lesson structure, including the selected learning level, scene data, and level variants. Groq free-tier access may still have per-model request and token limits; rate-limit responses are surfaced with a retry message.
 
 Check the app and inference server:
 ```powershell
@@ -63,7 +65,7 @@ The English voice list includes American and British voices. The available model
 
 ## Project structure
 
-- `server.ts` — Express app, Gemini lesson generation, follow-up Q&A, and the same-origin HeadTTS proxy.
+- `server.ts` — Express app, Groq lesson generation, follow-up Q&A, and the same-origin HeadTTS proxy.
 - `scripts/start-headtts.mjs` — starts the official HeadTTS Node server with CPU/q8 inference and local REST access.
 - `scripts/start-all.mjs` — manages the app and optional local inference processes.
 - `src/services/localSpeech.ts` — requests server-generated audio and combines audio/timing segments.
@@ -75,7 +77,7 @@ The English voice list includes American and British voices. The available model
 
 `data/learning_adjusted_years.csv` (Learning-Adjusted Years of School) is loaded by `server.ts` at startup.
 - `GET /api/countries` lists the countries for the landing-page dropdown.
-- When a student picks a country, the server finds its latest value, groups it into a learning-gap tier (below 4, 4 to 6.99, 7 to 9.49, 9.5+) and adds language and example rules to the Gemini prompt.
+- When a student picks a country, the server finds its latest value, groups it into a learning-gap tier (below 4, 4 to 6.99, 7 to 9.49, 9.5+) and adds language and example rules to the Groq prompt.
 - Each lesson shows a banner with the country's value and tier. Country is optional.
 
 HeadTTS is MIT licensed; the Kokoro timestamped model and its voices are Apache-2.0 licensed. See the [HeadTTS license](https://github.com/met4citizen/HeadTTS/blob/main/LICENSE), [Kokoro model card/license](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped), and the bundled [third-party notices](./public/third-party-notices.txt).

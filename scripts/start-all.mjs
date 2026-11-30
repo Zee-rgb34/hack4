@@ -48,7 +48,7 @@ if (startLocalHeadTTS) {
       console.error(
         `HeadTTS server exited${signal ? ` after ${signal}` : ` with code ${code ?? 'unknown'}`}.`
       );
-      console.error('The app will remain available and use its browser speech fallback.');
+      console.error('The app will remain available; narration will report an error until HeadTTS is available.');
     }
   });
 }

@@ -48,7 +48,7 @@ export const AboutView: React.FC<AboutViewProps> = ({ onStartAsking }) => {
           Don’t Just Read It. See It. Understand It.
         </h1>
         <p className="text-base text-slate-600 leading-relaxed max-w-3xl">
-          VisualLearn helps students grasp challenging classroom concepts by pairing Google Gemini’s
+          VisualLearn helps students grasp challenging classroom concepts by pairing Groq’s
           structured pedagogical reasoning with a deterministic, reusable HTML5 Canvas animation
           engine. Instead of generating static text or unpredictable code, the AI composes
           validated visual scenes with clear explanations and interactive controls.

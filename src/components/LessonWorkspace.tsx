@@ -19,7 +19,10 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { LEARNING_LEVELS, getLearningLevelMeta } from '../constants/learningLevels.ts';
-import { DEFAULT_HEADTTS_VOICE, HEADTTS_VOICES } from '../constants/headttsVoices.ts';
+import {
+  DEFAULT_HEADTTS_VOICE,
+  HEADTTS_VOICES,
+} from '../constants/headttsVoices.ts';
 import { AnimationCanvas } from '../engine/AnimationCanvas.tsx';
 import {
   LocalSpeechError,
@@ -53,22 +56,6 @@ function getDefaultParamsForScene(scene: VisualScene): Record<string, number> {
   return defaults;
 }
 
-function splitNarrationSentences(text: string): { text: string; start: number; end: number }[] {
-  const raw = text.trim();
-  if (!raw) return [];
-  const matches = raw.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [raw];
-  const segments: { text: string; start: number; end: number }[] = [];
-  let cursor = 0;
-  for (const m of matches) {
-    const idx = raw.indexOf(m, cursor);
-    const start = idx >= 0 ? idx : cursor;
-    const end = start + m.length;
-    segments.push({ text: m.trim(), start, end });
-    cursor = end;
-  }
-  return segments;
-}
-
 function resolveSceneContent(scene: VisualScene, level: LearningLevel) {
   const variant = scene.levelVariants?.[level];
   return {
@@ -79,8 +66,118 @@ function resolveSceneContent(scene: VisualScene, level: LearningLevel) {
 }
 
 interface CachedSpeech {
-  url: string;
+  audio: HTMLAudioElement;
+  objectUrl: string;
   wordTimings: SpeechWordTiming[];
+  timingSource: 'headtts' | 'estimated';
+}
+
+interface ScenePlaybackOptions {
+  autoplay?: boolean;
+  level?: LearningLevel;
+  voiceId?: string;
+}
+
+function loadAudioElement(audio: HTMLAudioElement, url: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let timeout = 0;
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      audio.removeEventListener('canplay', handleReady);
+      audio.removeEventListener('error', handleError);
+    };
+    const handleReady = () => {
+      cleanup();
+      resolve();
+    };
+    const handleError = () => {
+      cleanup();
+      reject(
+        new Error(
+          `The browser could not load HeadTTS audio (media error ${audio.error?.code ?? 'unknown'}).`
+        )
+      );
+    };
+
+    if (audio.readyState >= 3) {
+      resolve();
+      return;
+    }
+    audio.addEventListener('canplay', handleReady);
+    audio.addEventListener('error', handleError);
+    timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('HeadTTS audio did not become ready within 30 seconds.'));
+    }, 30_000);
+    audio.src = url;
+    audio.load();
+  });
+}
+
+function clearAudioHandlers(audio: HTMLAudioElement): void {
+  audio.onplay = null;
+  audio.onpause = null;
+  audio.ontimeupdate = null;
+  audio.onseeked = null;
+  audio.ondurationchange = null;
+  audio.onended = null;
+  audio.onerror = null;
+}
+
+function disposeCachedSpeech(speech: CachedSpeech): void {
+  speech.audio.pause();
+  clearAudioHandlers(speech.audio);
+  speech.audio.removeAttribute('src');
+  speech.audio.load();
+  URL.revokeObjectURL(speech.objectUrl);
+}
+
+function disposePreviewAudio(audio: HTMLAudioElement, objectUrl: string | null): void {
+  audio.pause();
+  clearAudioHandlers(audio);
+  audio.removeAttribute('src');
+  audio.load();
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+}
+
+function getCaptionTimeline(
+  text: string,
+  wordTimings: SpeechWordTiming[],
+  currentTime: number,
+  duration: number,
+  ended = false
+): { progress: number; revealEnd: number; spokenWord: { start: number; end: number } | null } {
+  if (ended) return { progress: 1, revealEnd: text.length, spokenWord: null };
+  const progress = duration > 0 && Number.isFinite(duration)
+    ? Math.max(0, Math.min(1, currentTime / duration))
+    : 0;
+  let lastSpoken: SpeechWordTiming | null = null;
+  let activeWord: SpeechWordTiming | null = null;
+
+  for (const timing of wordTimings) {
+    if (currentTime < timing.start) break;
+    lastSpoken = timing;
+    if (currentTime <= timing.end) activeWord = timing;
+  }
+
+  let revealEnd = 0;
+  if (lastSpoken) {
+    revealEnd = lastSpoken.charEnd;
+    while (
+      revealEnd < text.length &&
+      !/[\p{L}\p{N}]/u.test(text[revealEnd])
+    ) {
+      revealEnd += 1;
+    }
+  }
+
+  return {
+    progress,
+    revealEnd,
+    spokenWord: activeWord
+      ? { start: activeWord.charStart, end: activeWord.charEnd }
+      : null,
+  };
 }
 
 export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
@@ -96,9 +193,10 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const [levelLoading, setLevelLoading] = useState(false);
   const [levelError, setLevelError] = useState<string | null>(null);
 
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0); // 0..1 within current scene
   const [playbackSpeed, setPlaybackSpeed] = useState(0.9);
+  const [audioDuration, setAudioDuration] = useState<number | null>(null);
   const [audioVolume, setAudioVolume] = useState(1);
   const [paramOverrides, setParamOverrides] = useState<Record<string, Record<string, number>>>({});
   const [selectedRegion, setSelectedRegion] = useState<{
@@ -115,32 +213,41 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   const [showSubtitles, setShowSubtitles] = useState(true);
   const [autoPlayNarration, setAutoPlayNarration] = useState(true);
   const [isAudioLoading, setIsAudioLoading] = useState(false);
+  const [isAudioReady, setIsAudioReady] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>(DEFAULT_HEADTTS_VOICE);
-  const [speechBackend, setSpeechBackend] = useState<'headtts' | 'browser' | null>(null);
-  const [audioProgressRatio, setAudioProgressRatio] = useState<number | null>(null);
   const [spokenWordRange, setSpokenWordRange] = useState<{ start: number; end: number } | null>(
     null
   );
+  const [captionRevealEnd, setCaptionRevealEnd] = useState(0);
+  const [timingSource, setTimingSource] = useState<'headtts' | 'estimated' | null>(null);
 
-  // Sync refs to prevent overlapping playback & hold scene transition until audio completes
-  const speechPhaseRef = useRef<'idle' | 'loading' | 'speaking' | 'paused' | 'done'>('idle');
-  const utteranceTokenRef = useRef(0);
+  // All playback state is driven by this one media element's clock and events.
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const browserUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
-  const browserSpeechActiveRef = useRef(false);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewObjectUrlRef = useRef<string | null>(null);
+  const previewRequestRef = useRef(0);
   const speechCacheRef = useRef<Map<string, CachedSpeech>>(new Map());
-  const activeSpeechKeyRef = useRef<string | null>(null);
-  const manuallyStoppedSpeechKeyRef = useRef<string | null>(null);
-  const manualSpeechActiveRef = useRef(false);
-  const speechBackendFailureRef = useRef(false);
+  const speechPreparationRef = useRef<Map<string, Promise<CachedSpeech>>>(new Map());
+  const playbackRequestRef = useRef(0);
+  const isMountedRef = useRef(true);
   const isPlayingRef = useRef(isPlaying);
   const playbackSpeedRef = useRef(playbackSpeed);
   const audioVolumeRef = useRef(audioVolume);
+  const isMutedRef = useRef(isMuted);
+  const autoPlayNarrationRef = useRef(autoPlayNarration);
+  const lessonRef = useRef(lesson);
+  const activeLevelRef = useRef(activeLevel);
+  const selectedVoiceIdRef = useRef(selectedVoiceId);
   isPlayingRef.current = isPlaying;
   playbackSpeedRef.current = playbackSpeed;
   audioVolumeRef.current = audioVolume;
+  isMutedRef.current = isMuted;
+  autoPlayNarrationRef.current = autoPlayNarration;
+  lessonRef.current = lesson;
+  activeLevelRef.current = activeLevel;
+  selectedVoiceIdRef.current = selectedVoiceId;
 
   // Follow-up Q&A state
   const [followUpInput, setFollowUpInput] = useState('');
@@ -161,440 +268,303 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     [currentScene, activeLevel]
   );
 
-  const subtitleSegments = useMemo(
-    () => splitNarrationSentences(resolvedScene.narration),
-    [resolvedScene.narration]
-  );
+  const prepareSpeech = useCallback((text: string, voiceId: string): Promise<CachedSpeech> => {
+    const key = `${voiceId}:${text}`;
+    const cached = speechCacheRef.current.get(key);
+    if (cached) return Promise.resolve(cached);
+    const pending = speechPreparationRef.current.get(key);
+    if (pending) return pending;
 
-  const cancelSpeech = useCallback(() => {
-    utteranceTokenRef.current += 1;
-    manualSpeechActiveRef.current = false;
-    window.speechSynthesis?.cancel();
-    browserUtteranceRef.current = null;
-    browserSpeechActiveRef.current = false;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.onended = null;
-      audioRef.current.onerror = null;
-      audioRef.current.ontimeupdate = null;
-      audioRef.current.src = '';
-      audioRef.current = null;
-    }
-    activeSpeechKeyRef.current = null;
-    setIsAudioLoading(false);
-    setIsSpeaking(false);
-    setAudioProgressRatio(null);
-    setSpokenWordRange(null);
-    setSpeechBackend(null);
-    speechPhaseRef.current = 'idle';
-  }, []);
-
-  const playPreparedAudio = useCallback(
-    async (prepared: CachedSpeech, key: string, token: number, restart: boolean) => {
-      if (token !== utteranceTokenRef.current) return;
-
-      let audio = audioRef.current;
-      if (!audio || activeSpeechKeyRef.current !== key) {
-        audio?.pause();
-        audio = new Audio(prepared.url);
-        audio.preload = 'auto';
-        audioRef.current = audio;
-        activeSpeechKeyRef.current = key;
+    const task = (async () => {
+      const generated = await synthesizeLocalSpeech(text, voiceId);
+      if (generated.audio.size <= 44) {
+        throw new LocalSpeechError('invalid-response', 'HeadTTS returned empty audio.');
       }
 
-      if (restart) audio.currentTime = 0;
-      audio.playbackRate = playbackSpeedRef.current;
-      audio.volume = audioVolumeRef.current;
-      audio.ontimeupdate = () => {
-        if (utteranceTokenRef.current !== token) return;
-        if (audio.duration > 0 && Number.isFinite(audio.duration)) {
-          setAudioProgressRatio(audio.currentTime / audio.duration);
-        }
-        let currentWord: SpeechWordTiming | null = null;
-        for (const word of prepared.wordTimings) {
-          if (audio.currentTime < word.start) break;
-          currentWord = word;
-        }
-        setSpokenWordRange(
-          currentWord ? { start: currentWord.charStart, end: currentWord.charEnd } : null
-        );
-      };
-      audio.onended = () => {
-        if (utteranceTokenRef.current !== token) return;
-        setIsSpeaking(false);
-        setIsAudioLoading(false);
-        setAudioProgressRatio(null);
-        setSpokenWordRange(null);
-        manualSpeechActiveRef.current = false;
-        speechPhaseRef.current = 'done';
-      };
-      audio.onerror = () => {
-        if (utteranceTokenRef.current !== token) return;
-        setIsSpeaking(false);
-        setIsAudioLoading(false);
-        setAudioProgressRatio(null);
-        setSpokenWordRange(null);
-        manualSpeechActiveRef.current = false;
-        speechPhaseRef.current = 'done';
-        setSpeechNotice('Audio playback failed. Check this browser’s audio settings and try again.');
-      };
-
-      speechPhaseRef.current = 'speaking';
-      setIsAudioLoading(false);
-      setIsSpeaking(true);
+      const objectUrl = URL.createObjectURL(generated.audio);
+      const audio = new Audio();
+      audio.preload = 'auto';
       try {
-        await audio.play();
+        await loadAudioElement(audio, objectUrl);
+        if (!Number.isFinite(audio.duration) || audio.duration <= 0) {
+          throw new LocalSpeechError('invalid-response', 'HeadTTS returned audio with no duration.');
+        }
+        if (!isMountedRef.current) {
+          throw new LocalSpeechError('synthesis', 'The lesson was closed before narration was ready.');
+        }
+
+        const prepared: CachedSpeech = {
+          audio,
+          objectUrl,
+          wordTimings: generated.wordTimings,
+          timingSource: generated.timingSource,
+        };
+        speechCacheRef.current.set(key, prepared);
+        while (speechCacheRef.current.size > 12) {
+          const oldest = speechCacheRef.current.entries().next().value as
+            | [string, CachedSpeech]
+            | undefined;
+          if (!oldest || oldest[1].audio === audioRef.current) break;
+          speechCacheRef.current.delete(oldest[0]);
+          disposeCachedSpeech(oldest[1]);
+        }
+        return prepared;
       } catch (error: unknown) {
-        if (token !== utteranceTokenRef.current) return;
-        setIsSpeaking(false);
-        setIsAudioLoading(false);
-        manualSpeechActiveRef.current = false;
-        speechPhaseRef.current = 'done';
-        setSpeechNotice(
-          error instanceof DOMException && error.name === 'NotAllowedError'
-            ? 'Your browser blocked audio autoplay. Press Replay Voiceover to start it.'
-            : 'Audio playback could not start. Check this browser’s audio settings and try again.'
-        );
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+        URL.revokeObjectURL(objectUrl);
+        throw error;
       }
-    },
-    []
-  );
+    })();
 
-  const speakWithBrowser = useCallback((text: string, key: string, token: number) => {
-    if (!('speechSynthesis' in window) || !('SpeechSynthesisUtterance' in window)) {
-      throw new LocalSpeechError(
-        'browser-compatibility',
-        'This browser does not support built-in speech synthesis.'
-      );
-    }
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'en-US';
-    utterance.rate = playbackSpeedRef.current;
-    utterance.volume = audioVolumeRef.current;
-    browserSpeechActiveRef.current = true;
-    browserUtteranceRef.current = utterance;
-    activeSpeechKeyRef.current = key;
-    speechPhaseRef.current = 'speaking';
-    setSpeechBackend('browser');
-    setIsAudioLoading(false);
-    setIsSpeaking(true);
-
-    utterance.onboundary = (event) => {
-      if (token !== utteranceTokenRef.current) return;
-      const start = event.charIndex;
-      if (start < 0 || start >= text.length) return;
-      const matchedWord = text
-        .slice(start)
-        .match(/^[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/u)?.[0];
-      const length = event.charLength > 0 ? event.charLength : matchedWord?.length ?? 0;
-      if (length > 0) setSpokenWordRange({ start, end: start + length });
-    };
-    utterance.onend = () => {
-      if (token !== utteranceTokenRef.current) return;
-      browserSpeechActiveRef.current = false;
-      browserUtteranceRef.current = null;
-      setIsSpeaking(false);
-      setSpokenWordRange(null);
-      speechPhaseRef.current = 'done';
-    };
-    utterance.onerror = (event) => {
-      if (token !== utteranceTokenRef.current || event.error === 'canceled') return;
-      browserSpeechActiveRef.current = false;
-      browserUtteranceRef.current = null;
-      setIsSpeaking(false);
-      setSpokenWordRange(null);
-      speechPhaseRef.current = 'done';
-      speechBackendFailureRef.current = true;
-      setSpeechNotice(`Browser speech could not play: ${event.error}.`);
-    };
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+    speechPreparationRef.current.set(key, task);
+    void task.then(
+      () => {
+        if (speechPreparationRef.current.get(key) === task) speechPreparationRef.current.delete(key);
+      },
+      () => {
+        if (speechPreparationRef.current.get(key) === task) speechPreparationRef.current.delete(key);
+      }
+    );
+    return task;
   }, []);
 
-  const speakCurrentScene = useCallback(
-    async (
-      sceneToSpeak: VisualScene,
-      level: LearningLevel,
-      voiceId: string,
-      manual = false
-    ) => {
-      cancelSpeech();
-      manualSpeechActiveRef.current = manual;
-      if (manual) speechBackendFailureRef.current = false;
-      const token = utteranceTokenRef.current;
-      const content = resolveSceneContent(sceneToSpeak, level);
-      const text = content.narration.trim();
+  const playScene = useCallback(
+    async (index: number, options: ScenePlaybackOptions = {}) => {
+      const request = ++playbackRequestRef.current;
+      previewRequestRef.current += 1;
+      const activeLesson = lessonRef.current;
+      const scene = activeLesson.scenes[index];
+      if (!scene) return;
 
-      if (!text) {
-        speechPhaseRef.current = 'done';
+      const level = options.level ?? activeLevelRef.current;
+      const voiceId = options.voiceId ?? selectedVoiceIdRef.current;
+      const narration = resolveSceneContent(scene, level).narration.trim();
+      const previousAudio = audioRef.current;
+      if (previousAudio) {
+        previousAudio.pause();
+        clearAudioHandlers(previousAudio);
+      }
+      const previousPreview = previewAudioRef.current;
+      if (previousPreview) {
+        disposePreviewAudio(previousPreview, previewObjectUrlRef.current);
+      }
+      previewAudioRef.current = null;
+      previewObjectUrlRef.current = null;
+      audioRef.current = null;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsSpeaking(false);
+      setIsAudioReady(false);
+      setIsAudioLoading(true);
+      setAudioDuration(null);
+      setProgress(0);
+      setCaptionRevealEnd(0);
+      setSpokenWordRange(null);
+      setTimingSource(null);
+      setSceneIndex(index);
+      setSpeechNotice(null);
+
+      if (!narration) {
+        setIsAudioLoading(false);
+        setSpeechNotice('This scene has no narration. Playback is paused to keep the video synchronized.');
         return;
       }
 
-      const key = `${voiceId}:${text}`;
-      activeSpeechKeyRef.current = key;
-      speechPhaseRef.current = 'loading';
-      setIsAudioLoading(true);
-      setSpeechNotice(null);
-
+      let prepared: CachedSpeech;
       try {
-        let prepared = speechCacheRef.current.get(key);
-        if (!prepared) {
-          const generated = await synthesizeLocalSpeech(text, voiceId);
-          if (utteranceTokenRef.current !== token) return;
-
-          speechBackendFailureRef.current = false;
-          prepared = {
-            url: URL.createObjectURL(generated.audio),
-            wordTimings: generated.wordTimings,
-          };
-          speechCacheRef.current.set(key, prepared);
-          while (speechCacheRef.current.size > 6) {
-            const oldestKey = speechCacheRef.current.keys().next().value;
-            if (!oldestKey) break;
-            const oldest = speechCacheRef.current.get(oldestKey);
-            speechCacheRef.current.delete(oldestKey);
-            if (oldest) URL.revokeObjectURL(oldest.url);
-          }
-        }
-        if (utteranceTokenRef.current !== token) return;
-        setSpeechBackend('headtts');
-
-        if (!isPlayingRef.current && !manualSpeechActiveRef.current) {
-          speechPhaseRef.current = 'paused';
-          setIsAudioLoading(false);
-          return;
-        }
-
-        await playPreparedAudio(prepared, key, token, true);
-      } catch (err: unknown) {
-        if (utteranceTokenRef.current !== token) return;
+        prepared = await prepareSpeech(narration, voiceId);
+      } catch (error: unknown) {
+        if (request !== playbackRequestRef.current || !isMountedRef.current) return;
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error('HeadTTS scene audio preparation failed:', error);
         setIsAudioLoading(false);
-        setAudioProgressRatio(null);
-        setSpokenWordRange(null);
-        const detail = err instanceof Error ? err.message : String(err);
-        console.error('HeadTTS narration failed; attempting browser speech fallback:', err);
-        setSpeechNotice(
-          `${err instanceof LocalSpeechError ? err.message : `HeadTTS narration failed: ${detail}`}. Using the lower-quality voice built into this browser.`
+        setSpeechNotice(`HeadTTS could not prepare this scene. ${detail}`);
+        return;
+      }
+      if (request !== playbackRequestRef.current || !isMountedRef.current) return;
+
+      const audio = prepared.audio;
+      audio.pause();
+      clearAudioHandlers(audio);
+      audio.currentTime = 0;
+      audio.playbackRate = playbackSpeedRef.current;
+      audio.volume = isMutedRef.current ? 0 : audioVolumeRef.current;
+      audioRef.current = audio;
+      setAudioDuration(audio.duration);
+      setTimingSource(prepared.timingSource);
+      setIsAudioReady(true);
+      setIsAudioLoading(false);
+
+      const updateTimeline = (ended = false) => {
+        if (request !== playbackRequestRef.current) return;
+        const timeline = getCaptionTimeline(
+          narration,
+          prepared.wordTimings,
+          audio.currentTime,
+          audio.duration,
+          ended
         );
-        if (!isPlayingRef.current && !manualSpeechActiveRef.current) {
-          speechPhaseRef.current = 'paused';
-          return;
+        setProgress(timeline.progress);
+        setCaptionRevealEnd(timeline.revealEnd);
+        setSpokenWordRange(timeline.spokenWord);
+      };
+
+      audio.onplay = () => {
+        if (request !== playbackRequestRef.current) return;
+        isPlayingRef.current = true;
+        setIsPlaying(true);
+        setIsSpeaking(true);
+        setSpeechNotice(null);
+      };
+      audio.onpause = () => {
+        if (request !== playbackRequestRef.current) return;
+        updateTimeline();
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        setIsSpeaking(false);
+      };
+      audio.ontimeupdate = () => updateTimeline();
+      audio.onseeked = () => updateTimeline();
+      audio.ondurationchange = () => {
+        if (request === playbackRequestRef.current && Number.isFinite(audio.duration)) {
+          setAudioDuration(audio.duration);
+          updateTimeline();
         }
+      };
+      audio.onended = () => {
+        if (request !== playbackRequestRef.current) return;
+        updateTimeline(true);
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        setIsSpeaking(false);
+        const nextIndex = index + 1;
+        if (nextIndex < lessonRef.current.scenes.length) {
+          void playScene(nextIndex, { autoplay: autoPlayNarrationRef.current });
+        }
+      };
+      audio.onerror = () => {
+        if (request !== playbackRequestRef.current) return;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        setIsSpeaking(false);
+        setIsAudioReady(false);
+        setIsAudioLoading(false);
+        audioRef.current = null;
+        const failedSpeechKey = `${voiceId}:${narration}`;
+        const failedSpeech = speechCacheRef.current.get(failedSpeechKey);
+        if (failedSpeech) {
+          speechCacheRef.current.delete(failedSpeechKey);
+          disposeCachedSpeech(failedSpeech);
+        }
+        setSpeechNotice('HeadTTS audio playback failed. Check the browser audio output and retry this scene.');
+      };
+      updateTimeline();
+
+      if (options.autoplay ?? true) {
         try {
-          speakWithBrowser(text, key, token);
-        } catch (fallbackError: unknown) {
+          await audio.play();
+        } catch (error: unknown) {
+          if (request !== playbackRequestRef.current) return;
+          isPlayingRef.current = false;
+          setIsPlaying(false);
           setIsSpeaking(false);
-          manualSpeechActiveRef.current = false;
-          speechPhaseRef.current = 'done';
-          speechBackendFailureRef.current = true;
-          const fallbackDetail =
-            fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
           setSpeechNotice(
-            `HeadTTS narration failed (${detail.slice(0, 100)}); browser speech is unavailable (${fallbackDetail}).`
+            error instanceof DOMException && error.name === 'NotAllowedError'
+              ? 'The browser blocked audio autoplay. Press Play to start the synchronized scene.'
+              : 'HeadTTS audio could not start. Check the browser audio output and retry.'
           );
         }
       }
+
+      const nextScene = lessonRef.current.scenes[index + 1];
+      const nextNarration = nextScene
+        ? resolveSceneContent(nextScene, level).narration.trim()
+        : '';
+      if (nextNarration) {
+        void prepareSpeech(nextNarration, voiceId).catch((error: unknown) => {
+          console.warn('HeadTTS could not prefetch the next scene; it will retry at transition.', error);
+        });
+      }
     },
-    [cancelSpeech, playPreparedAudio, speakWithBrowser]
+    [prepareSpeech]
   );
 
-  useEffect(() => {
-    const cache = speechCacheRef.current;
-    return () => {
-      cancelSpeech();
-      for (const speech of cache.values()) {
-        URL.revokeObjectURL(speech.url);
-      }
-      cache.clear();
-    };
-  }, [cancelSpeech]);
-
-  // Reset workspace state when opening a genuinely different lesson topic
   const lessonResetKey = `${lesson.id}::${lesson.question}`;
   const prevQuestionRef = useRef<string>(lesson.question);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      playbackRequestRef.current += 1;
+      previewRequestRef.current += 1;
+      const activeAudio = audioRef.current;
+      if (activeAudio) {
+        activeAudio.pause();
+        clearAudioHandlers(activeAudio);
+      }
+      const previewAudio = previewAudioRef.current;
+      if (previewAudio) {
+        disposePreviewAudio(previewAudio, previewObjectUrlRef.current);
+      }
+      previewObjectUrlRef.current = null;
+      previewAudioRef.current = null;
+      for (const speech of speechCacheRef.current.values()) {
+        disposeCachedSpeech(speech);
+      }
+      speechCacheRef.current.clear();
+    };
+  }, []);
+
   useEffect(() => {
     const isNewQuestion = prevQuestionRef.current !== lesson.question;
     prevQuestionRef.current = lesson.question;
+    const initialLevel = lesson.learningLevel || 'intermediate';
+    setActiveLevel(initialLevel);
+    setSceneIndex(0);
+    setProgress(0);
+    setSelectedRegion(null);
     if (isNewQuestion || lesson.source === 'sample') {
-      setSceneIndex(0);
-      setProgress(0);
-      setIsPlaying(true);
       setParamOverrides({});
-      setSelectedRegion(null);
       setMessages([]);
       setFollowUpError(null);
-    } else {
-      // Regenerated AI lesson for a different level of the same question
-      setSceneIndex(0);
-      setProgress(0);
-      setIsPlaying(true);
-      setSelectedRegion(null);
     }
-    setSpeechNotice(null);
-    manuallyStoppedSpeechKeyRef.current = null;
-    speechBackendFailureRef.current = false;
-    cancelSpeech();
-  }, [lessonResetKey, lesson.source, cancelSpeech]);
+    void playScene(0, {
+      autoplay: autoPlayNarrationRef.current,
+      level: initialLevel,
+    });
 
-  // Apply playback settings to active server audio or browser speech.
+    return () => {
+      playbackRequestRef.current += 1;
+      const activeAudio = audioRef.current;
+      if (activeAudio) {
+        activeAudio.pause();
+        clearAudioHandlers(activeAudio);
+      }
+      audioRef.current = null;
+    };
+  }, [lessonResetKey, lesson.source, lesson.learningLevel, playScene]);
+
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = Math.max(0.75, Math.min(1.5, playbackSpeed));
     }
-    if (browserUtteranceRef.current) {
-      browserUtteranceRef.current.rate = Math.max(0.75, Math.min(1.5, playbackSpeed));
+    if (previewAudioRef.current) {
+      previewAudioRef.current.playbackRate = Math.max(0.75, Math.min(1.5, playbackSpeed));
     }
   }, [playbackSpeed]);
 
   useEffect(() => {
-    if (audioRef.current) audioRef.current.volume = audioVolume;
-    if (browserUtteranceRef.current) browserUtteranceRef.current.volume = audioVolume;
-  }, [audioVolume]);
+    const volume = isMuted ? 0 : audioVolume;
+    if (audioRef.current) audioRef.current.volume = volume;
+    if (previewAudioRef.current) previewAudioRef.current.volume = volume;
+  }, [audioVolume, isMuted]);
 
-  // Clear selected canvas region when changing scenes
   useEffect(() => {
     setSelectedRegion(null);
   }, [sceneIndex]);
-
-  // Keep the narration transport aligned with scene and animation playback.
-  useEffect(() => {
-    if (isMuted) {
-      cancelSpeech();
-      speechPhaseRef.current = 'done';
-      return;
-    }
-    const text = resolveSceneContent(currentScene, activeLevel).narration.trim();
-    const key = `${selectedVoiceId}:${text}`;
-
-    if (!isPlaying) {
-      if (audioRef.current && !audioRef.current.paused) {
-        audioRef.current.pause();
-        setIsSpeaking(false);
-        speechPhaseRef.current = 'paused';
-      } else if (
-        browserSpeechActiveRef.current &&
-        window.speechSynthesis.speaking &&
-        !window.speechSynthesis.paused
-      ) {
-        window.speechSynthesis.pause();
-        setIsSpeaking(false);
-        speechPhaseRef.current = 'paused';
-      }
-      return;
-    }
-
-    if (manuallyStoppedSpeechKeyRef.current === key) {
-      speechPhaseRef.current = 'done';
-      return;
-    }
-    if (speechBackendFailureRef.current && !manualSpeechActiveRef.current) {
-      speechPhaseRef.current = 'done';
-      return;
-    }
-    if (
-      !autoPlayNarration &&
-      !(manualSpeechActiveRef.current && activeSpeechKeyRef.current === key)
-    ) {
-      cancelSpeech();
-      manualSpeechActiveRef.current = false;
-      speechPhaseRef.current = 'done';
-      return;
-    }
-    if (
-      (speechPhaseRef.current === 'loading' || speechPhaseRef.current === 'speaking') &&
-      activeSpeechKeyRef.current === key
-    ) {
-      return;
-    }
-    if (speechPhaseRef.current === 'paused' && activeSpeechKeyRef.current === key) {
-      if (browserSpeechActiveRef.current) {
-        window.speechSynthesis.resume();
-        setIsSpeaking(true);
-        speechPhaseRef.current = 'speaking';
-        return;
-      }
-      const cached = speechCacheRef.current.get(key);
-      if (audioRef.current) {
-        const prepared = cached ?? {
-          url: audioRef.current.src,
-          wordTimings: [],
-        };
-        void playPreparedAudio(prepared, key, utteranceTokenRef.current, false);
-      } else if (cached) {
-        void playPreparedAudio(cached, key, utteranceTokenRef.current, false);
-      } else if (
-        autoPlayNarration ||
-        (manualSpeechActiveRef.current && activeSpeechKeyRef.current === key)
-      ) {
-        manualSpeechActiveRef.current = false;
-        void speakCurrentScene(currentScene, activeLevel, selectedVoiceId);
-      }
-      return;
-    }
-
-    if (speechPhaseRef.current === 'done' && activeSpeechKeyRef.current === key) return;
-    if (speechPhaseRef.current === 'loading' && activeSpeechKeyRef.current === key) return;
-    manualSpeechActiveRef.current = false;
-    void speakCurrentScene(currentScene, activeLevel, selectedVoiceId);
-  }, [
-    lesson.id,
-    sceneIndex,
-    activeLevel,
-    isPlaying,
-    isMuted,
-    autoPlayNarration,
-    selectedVoiceId,
-    currentScene,
-    speakCurrentScene,
-    cancelSpeech,
-    playPreparedAudio,
-  ]);
-
-  // Hold each scene at its end until local narration has finished.
-  useEffect(() => {
-    if (!isPlaying) return;
-    let rafId = 0;
-    let last = performance.now();
-
-    const tick = (now: number) => {
-      const dt = (now - last) / 1000;
-      last = now;
-      const duration = Math.max(4, currentScene.durationSec || 8);
-
-      setProgress((prev) => {
-        const next = Math.min(1, prev + (dt * playbackSpeed) / duration);
-        if (next >= 1) {
-          const speechStillActive =
-            !isMuted &&
-            (speechPhaseRef.current === 'loading' || speechPhaseRef.current === 'speaking');
-          if (speechStillActive) {
-            return 1;
-          }
-
-          if (sceneIndex < lesson.scenes.length - 1) {
-            setSceneIndex((idx) => idx + 1);
-            return 0;
-          } else {
-            setIsPlaying(false);
-            return 1;
-          }
-        }
-        return next;
-      });
-      rafId = requestAnimationFrame(tick);
-    };
-
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [
-    isPlaying,
-    isMuted,
-    playbackSpeed,
-    sceneIndex,
-    lesson.scenes.length,
-    currentScene.durationSec,
-  ]);
 
   const handleSwitchLevel = async (nextLevel: LearningLevel) => {
     if (nextLevel === activeLevel || levelLoading) return;
@@ -603,7 +573,6 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     if (lesson.source === 'sample') {
       setActiveLevel(nextLevel);
       setProgress(0);
-      setIsPlaying(true);
       onLessonUpdate?.({ ...lesson, learningLevel: nextLevel });
       return;
     }
@@ -618,7 +587,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
     }
 
     setLevelLoading(true);
-    cancelSpeech();
+    audioRef.current?.pause();
     try {
       const res = await fetch('/api/lessons/generate', {
         method: 'POST',
@@ -680,99 +649,149 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
   };
 
   const handleReplayScene = () => {
-    setProgress(0);
-    setIsPlaying(true);
-    if (!isMuted) {
-      manuallyStoppedSpeechKeyRef.current = null;
-      void speakCurrentScene(currentScene, activeLevel, selectedVoiceId, true);
-    }
+    void playScene(sceneIndex, { autoplay: true });
   };
 
   const handleReplayVoiceover = () => {
-    manuallyStoppedSpeechKeyRef.current = null;
     if (isMuted) {
+      isMutedRef.current = false;
       setIsMuted(false);
     }
-    void speakCurrentScene(currentScene, activeLevel, selectedVoiceId, true);
+    void playScene(sceneIndex, { autoplay: true });
+  };
+
+  const handlePreviewVoice = () => {
+    const previewText =
+      'Hello! This is a natural teacher voice preview. I will explain each idea clearly and patiently.';
+    const request = ++previewRequestRef.current;
+    const voiceId = selectedVoiceId;
+
+    void (async () => {
+      let preview: HTMLAudioElement | null = null;
+      let url: string | null = null;
+      try {
+        const generated = await synthesizeLocalSpeech(previewText, voiceId);
+        if (
+          request !== previewRequestRef.current ||
+          !isMountedRef.current ||
+          selectedVoiceIdRef.current !== voiceId
+        ) {
+          return;
+        }
+        if (generated.audio.size <= 44) {
+          throw new LocalSpeechError('invalid-response', 'HeadTTS returned empty audio.');
+        }
+        audioRef.current?.pause();
+        if (previewAudioRef.current) {
+          disposePreviewAudio(previewAudioRef.current, previewObjectUrlRef.current);
+        }
+        previewAudioRef.current = null;
+        previewObjectUrlRef.current = null;
+        const objectUrl = URL.createObjectURL(generated.audio);
+        url = objectUrl;
+        const previewAudio = new Audio();
+        preview = previewAudio;
+        previewObjectUrlRef.current = objectUrl;
+        previewAudioRef.current = previewAudio;
+        previewAudio.preload = 'auto';
+        previewAudio.volume = isMuted ? 0 : audioVolume;
+        previewAudio.playbackRate = playbackSpeed;
+        previewAudio.onended = () => {
+          disposePreviewAudio(previewAudio, objectUrl);
+          if (previewAudioRef.current === previewAudio) {
+            previewAudioRef.current = null;
+            previewObjectUrlRef.current = null;
+          }
+        };
+        previewAudio.onerror = () => {
+          disposePreviewAudio(previewAudio, objectUrl);
+          if (previewAudioRef.current === previewAudio) {
+            previewAudioRef.current = null;
+            previewObjectUrlRef.current = null;
+          }
+          setSpeechNotice('HeadTTS voice preview could not play.');
+        };
+        await loadAudioElement(previewAudio, objectUrl);
+        if (request !== previewRequestRef.current || !isMountedRef.current) {
+          disposePreviewAudio(previewAudio, objectUrl);
+          return;
+        }
+        await previewAudio.play();
+        setSpeechNotice('Previewing the selected HeadTTS voice.');
+      } catch (error: unknown) {
+        if (preview && url) {
+          disposePreviewAudio(preview, url);
+          if (previewAudioRef.current === preview) {
+            previewAudioRef.current = null;
+            previewObjectUrlRef.current = null;
+          }
+        }
+        if (request !== previewRequestRef.current || !isMountedRef.current) return;
+        setSpeechNotice(
+          error instanceof Error
+            ? `Voice preview unavailable: ${error.message}`
+            : 'Voice preview is unavailable.'
+        );
+      }
+    })();
   };
 
   const handleStopNarration = () => {
-    const text = resolveSceneContent(currentScene, activeLevel).narration.trim();
-    manuallyStoppedSpeechKeyRef.current = `${selectedVoiceId}:${text}`;
-    manualSpeechActiveRef.current = false;
-    cancelSpeech();
-    speechPhaseRef.current = 'done';
+    audioRef.current?.pause();
   };
 
   const handleRestartLesson = () => {
-    manuallyStoppedSpeechKeyRef.current = null;
-    speechBackendFailureRef.current = false;
-    setSceneIndex(0);
-    setProgress(0);
-    setIsPlaying(true);
-    if (!isMuted && sceneIndex === 0 && autoPlayNarration) {
-      manuallyStoppedSpeechKeyRef.current = null;
-      void speakCurrentScene(lesson.scenes[0], activeLevel, selectedVoiceId);
-    }
+    void playScene(0, { autoplay: true });
   };
 
   const handlePrevScene = () => {
-    if (sceneIndex > 0) {
-      setSceneIndex(sceneIndex - 1);
-      setProgress(0);
-      setIsPlaying(true);
-    }
+    if (sceneIndex > 0) void playScene(sceneIndex - 1, { autoplay: isPlayingRef.current });
   };
 
   const handleNextScene = () => {
     if (sceneIndex < lesson.scenes.length - 1) {
-      setSceneIndex(sceneIndex + 1);
-      setProgress(0);
-      setIsPlaying(true);
+      void playScene(sceneIndex + 1, { autoplay: isPlayingRef.current });
     }
   };
 
-  // Prefer Kokoro word timings, then audio position, and finally animation progress.
-  const activeSubtitleSegment = useMemo(() => {
-    if (subtitleSegments.length === 0) return null;
-    if (spokenWordRange && isSpeaking) {
-      const found = subtitleSegments.find(
-        (segment) =>
-          spokenWordRange.start >= segment.start && spokenWordRange.start <= segment.end + 2
-      );
-      if (found) return found;
-    }
-    if (audioProgressRatio !== null && isSpeaking) {
-      const index = Math.min(
-        subtitleSegments.length - 1,
-        Math.floor(audioProgressRatio * subtitleSegments.length)
-      );
-      return subtitleSegments[index] ?? null;
-    }
-    const index = Math.min(
-      subtitleSegments.length - 1,
-      Math.floor(progress * subtitleSegments.length)
-    );
-    return subtitleSegments[index] ?? null;
-  }, [
-    subtitleSegments,
-    audioProgressRatio,
-    spokenWordRange,
-    isSpeaking,
-    progress,
-  ]);
-  const activeSubtitleText = activeSubtitleSegment?.text ?? resolvedScene.shortExplanation;
+  const activeSubtitleText = resolvedScene.narration.slice(0, captionRevealEnd).trimEnd();
   const highlightedSubtitleWord =
-    isSpeaking &&
     spokenWordRange &&
-    activeSubtitleSegment &&
-    spokenWordRange.start >= activeSubtitleSegment.start &&
-    spokenWordRange.end <= activeSubtitleSegment.end
+    spokenWordRange.start >= 0 &&
+    spokenWordRange.end <= activeSubtitleText.length
       ? {
-          start: spokenWordRange.start - activeSubtitleSegment.start,
-          end: spokenWordRange.end - activeSubtitleSegment.start,
+          start: spokenWordRange.start,
+          end: spokenWordRange.end,
         }
       : null;
+
+  const togglePlayback = () => {
+    const audio = audioRef.current;
+    if (!audio || !isAudioReady) return;
+    if (audio.paused) {
+      if (audio.ended) audio.currentTime = 0;
+      void audio.play().catch((error: unknown) => {
+        setSpeechNotice(
+          error instanceof DOMException && error.name === 'NotAllowedError'
+            ? 'The browser blocked audio playback. Press Play again to start the synchronized scene.'
+            : 'HeadTTS audio could not start. Check the browser audio output and retry.'
+        );
+      });
+    } else {
+      audio.pause();
+    }
+  };
+
+  const seekPlayback = (nextProgress: number) => {
+    const audio = audioRef.current;
+    if (!audio || !Number.isFinite(audio.duration)) return;
+    audio.currentTime = Math.max(0, Math.min(1, nextProgress)) * audio.duration;
+  };
+
+  const changeVoice = (voiceId: string) => {
+    setSelectedVoiceId(voiceId);
+    void playScene(sceneIndex, { voiceId, autoplay: isPlayingRef.current });
+  };
 
   const sendFollowUp = async (questionText: string) => {
     const trimmed = questionText.trim();
@@ -850,7 +869,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => {
-                cancelSpeech();
+                audioRef.current?.pause();
                 onBack();
               }}
               className="inline-flex items-center gap-1.5 text-slate-700 hover:text-indigo-800 font-semibold cursor-pointer mr-2"
@@ -975,7 +994,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 )}
                 {!isMuted && isSpeaking && (
                   <span className="text-xs text-slate-500">
-                    · {speechBackend === 'browser' ? 'Browser fallback speaking' : 'HeadTTS voice speaking'}
+                    · HeadTTS narration playing
                   </span>
                 )}
               </div>
@@ -997,6 +1016,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 isPlaying={isPlaying}
                 progress={progress}
                 playbackSpeed={playbackSpeed}
+                audioElement={audioRef.current}
                 interactiveParams={activeParams}
                 selectedRegionId={selectedRegion?.id ?? null}
                 onSelectRegion={setSelectedRegion}
@@ -1006,6 +1026,14 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
             {/* On-Screen Subtitles Bar matching spoken narration */}
             {showSubtitles && (
               <div className="bg-slate-950/92 border-t border-slate-800/80 px-4 py-3 text-center">
+                {timingSource === 'estimated' && (
+                  <span
+                    className="mb-1 block text-[10px] font-medium uppercase tracking-wide text-amber-300"
+                    title="HeadTTS did not provide complete word alignment; caption timing is estimated from the generated audio duration."
+                  >
+                    Estimated word timing
+                  </span>
+                )}
                 <p className="text-xs sm:text-sm font-medium text-slate-100 leading-relaxed max-w-3xl mx-auto">
                   {highlightedSubtitleWord ? (
                     <>
@@ -1061,15 +1089,13 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 max={1}
                 step={0.005}
                 value={progress}
-                onChange={(e) => {
-                  setProgress(Number(e.target.value));
-                  setIsPlaying(false);
-                }}
-                aria-label="Scene animation progress"
-                className="w-full accent-indigo-700 cursor-pointer"
+                onChange={(e) => seekPlayback(Number(e.target.value))}
+                disabled={!isAudioReady}
+                aria-label="Scene playback position"
+                className="w-full accent-indigo-700 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
               />
               <span className="text-xs font-mono text-slate-500 tabular-nums w-12 text-right">
-                {currentScene.durationSec}s
+                {audioDuration ? `${Math.ceil(audioDuration)}s` : '--'}
               </span>
             </div>
 
@@ -1078,21 +1104,12 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    if (progress >= 0.99 && sceneIndex === lesson.scenes.length - 1) {
-                      handleRestartLesson();
-                    } else {
-                      setIsPlaying((p) => !p);
-                    }
-                  }}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-indigo-800 hover:bg-indigo-900 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  onClick={togglePlayback}
+                  disabled={!isAudioReady}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-indigo-800 hover:bg-indigo-900 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-                  {isPlaying
-                    ? 'Pause'
-                    : progress >= 0.99 && sceneIndex === lesson.scenes.length - 1
-                    ? 'Replay All'
-                    : 'Play'}
+                  {isAudioLoading ? 'Preparing…' : isPlaying ? 'Pause' : 'Play'}
                 </button>
 
                 <button
@@ -1131,10 +1148,10 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                   type="button"
                   onClick={handleStopNarration}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                  aria-label="Stop narration"
+                  aria-label="Pause synchronized playback"
                 >
                   <Square className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Stop Narration</span>
+                  <span className="hidden sm:inline">Pause Narration</span>
                 </button>
 
                 <button
@@ -1232,17 +1249,22 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                   <select
                     id="voice-select"
                     value={selectedVoiceId}
-                    onChange={(e) => setSelectedVoiceId(e.target.value)}
+                    onChange={(e) => changeVoice(e.target.value)}
                     className="max-w-[270px] truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-700 focus:outline-none"
                   >
-                    <optgroup label="HeadTTS · server narration">
-                      {HEADTTS_VOICES.map((voice) => (
-                        <option key={voice.id} value={voice.id}>
-                          {voice.label}
-                        </option>
-                      ))}
-                    </optgroup>
+                    {HEADTTS_VOICES.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.label}
+                      </option>
+                    ))}
                   </select>
+                  <button
+                    type="button"
+                    onClick={handlePreviewVoice}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Preview
+                  </button>
                 </div>
                 <label className="flex items-center gap-2 text-[11px] text-slate-500 cursor-pointer">
                   <input
@@ -1264,11 +1286,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                   <button
                     key={sc.id}
                     type="button"
-                    onClick={() => {
-                      setSceneIndex(idx);
-                      setProgress(0);
-                      setIsPlaying(true);
-                    }}
+                    onClick={() => void playScene(idx, { autoplay: isPlayingRef.current })}
                     className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
                       active
                         ? 'bg-indigo-50 border-indigo-300 text-indigo-950'
@@ -1419,7 +1437,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          cancelSpeech();
+                          audioRef.current?.pause();
                           onVisualizeQuestion(
                             msg.suggestedVisualQuestion!,
                             lesson.detectedSubject
