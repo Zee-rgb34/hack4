@@ -981,10 +981,11 @@ async function prefetchLessonNarration(lesson: LessonPlan, voice: string = DEFAU
   }
 }
 
-async function startServer() {
+async function createServerApp() {
   const app = express();
   const httpServer = createHttpServer(app);
-  const port = HAS_EXPLICIT_PORT ? DEFAULT_PORT : await findAvailablePort(DEFAULT_PORT);
+  const isVercel = process.env.VERCEL === '1';
+  const port = isVercel || HAS_EXPLICIT_PORT ? DEFAULT_PORT : await findAvailablePort(DEFAULT_PORT);
   if (port !== DEFAULT_PORT) {
     console.warn(`Port ${DEFAULT_PORT} is already in use; using ${port}.`);
   }
@@ -1086,10 +1087,12 @@ async function startServer() {
     const available = TTS_ENGINE === 'groq' ? Boolean(getGroqClient()) : await probeHeadTTSServer();
     res.status(available ? 200 : 503).json({
       available,
-      engine: 'HeadTTS',
+      engine: TTS_ENGINE === 'groq' ? 'Groq' : 'HeadTTS',
       message: available
-        ? 'The HeadTTS inference server is reachable.'
-        : 'The HeadTTS inference server is unavailable; lesson narration cannot play until it is restored.',
+        ? `The ${TTS_ENGINE === 'groq' ? 'Groq speech service' : 'HeadTTS inference server'} is available.`
+        : TTS_ENGINE === 'groq'
+          ? 'Groq speech is not configured; lesson narration cannot play until it is configured.'
+          : 'The HeadTTS inference server is unavailable; lesson narration cannot play until it is restored.',
     });
   });
 
@@ -1265,7 +1268,7 @@ async function startServer() {
         }
       }
 
-      res.json({ engine: 'HeadTTS', segments });
+      res.json({ engine: TTS_ENGINE === 'groq' ? 'Groq' : 'HeadTTS', segments });
     } catch (error) {
       const serviceError =
         error instanceof SpeechServiceError
@@ -1560,7 +1563,7 @@ Also decide if generating a dedicated visual animation for this follow-up questi
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isVercel && process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -1570,7 +1573,7 @@ Also decide if generating a dedicated visual animation for this follow-up questi
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!isVercel) {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
@@ -1580,44 +1583,50 @@ Also decide if generating a dedicated visual animation for this follow-up questi
     }
   }
 
-  httpServer.once('error', (error: NodeJS.ErrnoException) => {
-    const detail =
-      error.code === 'EADDRINUSE'
-        ? `Port ${port} became unavailable before the server could start.`
-        : error.message;
-    console.error(`Unable to start VisualLearn server: ${detail}`);
-    process.exitCode = 1;
-  });
-  httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`VisualLearn server listening on http://localhost:${port}`);
-    setTimeout(() => {
-      void (async () => {
-        try {
-          if (TTS_ENGINE === 'groq') return;
-          const readyDeadline = Date.now() + 60_000;
-          while (!(await probeHeadTTSServer())) {
-            if (Date.now() >= readyDeadline) {
-              console.warn('HeadTTS prewarm deferred: inference server did not become ready.');
-              return;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 1_000));
-          }
-          await ensureHeadTTSVoice(DEFAULT_HEADTTS_VOICE);
-          await synthesizeChunk('Ready.', DEFAULT_HEADTTS_VOICE);
-          console.log('HeadTTS model and default voice prewarmed.');
-        } catch (error) {
-          console.warn(
-            'HeadTTS prewarm deferred:',
-            error instanceof Error ? error.message : String(error)
-          );
-        }
-      })();
-    }, 2_000);
-  });
+  return { app, httpServer, port };
 }
 
-void startServer().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(`Unable to start VisualLearn server: ${message}`);
-  process.exitCode = 1;
-});
+export const serverApp = createServerApp();
+
+if (process.env.VERCEL !== '1') {
+  void serverApp.then(({ httpServer, port }) => {
+    httpServer.once('error', (error: NodeJS.ErrnoException) => {
+      const detail =
+        error.code === 'EADDRINUSE'
+          ? `Port ${port} became unavailable before the server could start.`
+          : error.message;
+      console.error(`Unable to start VisualLearn server: ${detail}`);
+      process.exitCode = 1;
+    });
+    httpServer.listen(port, '0.0.0.0', () => {
+      console.log(`VisualLearn server listening on http://localhost:${port}`);
+      setTimeout(() => {
+        void (async () => {
+          try {
+            if (TTS_ENGINE === 'groq') return;
+            const readyDeadline = Date.now() + 60_000;
+            while (!(await probeHeadTTSServer())) {
+              if (Date.now() >= readyDeadline) {
+                console.warn('HeadTTS prewarm deferred: inference server did not become ready.');
+                return;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+            await ensureHeadTTSVoice(DEFAULT_HEADTTS_VOICE);
+            await synthesizeChunk('Ready.', DEFAULT_HEADTTS_VOICE);
+            console.log('HeadTTS model and default voice prewarmed.');
+          } catch (error) {
+            console.warn(
+              'HeadTTS prewarm deferred:',
+              error instanceof Error ? error.message : String(error)
+            );
+          }
+        })();
+      }, 2_000);
+    });
+  }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Unable to start VisualLearn server: ${message}`);
+    process.exitCode = 1;
+  });
+}

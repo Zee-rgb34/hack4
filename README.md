@@ -8,7 +8,7 @@ VisualLearn turns educational questions and classroom concepts into interactive,
 
 - Node.js `^20.19.0` or `>=22.12.0`.
 - Internet access on the inference host for the first model and voice downloads.
-- A persistent Node.js process and writable cache directories for production server inference.
+- For self-hosted HeadTTS production inference, a persistent Node.js process and writable cache directories.
 
 ## Run locally
 
@@ -81,3 +81,12 @@ The English voice list includes American and British voices. The available model
 - Each lesson shows a banner with the country's value and tier. Country is optional.
 
 HeadTTS is MIT licensed; the Kokoro timestamped model and its voices are Apache-2.0 licensed. See the [HeadTTS license](https://github.com/met4citizen/HeadTTS/blob/main/LICENSE), [Kokoro model card/license](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped), and the bundled [third-party notices](./public/third-party-notices.txt).
+
+## Deploy to Vercel
+
+The repository includes a Vercel configuration for building the Vite frontend into `dist` and routing `/api/*` requests through the Express serverless function in `api/[...path].ts`. Import the repository into Vercel and add these server-side environment variables in the project settings:
+
+- `GROQ_API_KEY` and `GROQ_MODEL` for lesson generation and follow-up answers.
+- `TTS_ENGINE=groq` to use Groq-hosted speech instead of the local HeadTTS process. Set `GROQ_TTS_MODEL` and `GROQ_TTS_VOICE` only if you need to override their defaults.
+
+HeadTTS's local inference process and writable model cache are not suitable for Vercel Functions. Vercel's filesystem is also ephemeral: shared lessons written by the current JSON-file store are not durable across deployments or function instances. Use a persistent database or object store before relying on saved shares in a Vercel deployment. Local `npm run dev` behavior remains unchanged.
