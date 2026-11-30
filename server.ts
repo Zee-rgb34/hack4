@@ -1131,9 +1131,15 @@ async function createServerApp() {
   }
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, aiConfigured: Boolean(getGroqClient() && getGroqModel()) });
+  res.json({
+    ok: true,
+    groqKeyPresent: Boolean(process.env.GROQ_API_KEY?.trim()),
+    groqModelPresent: Boolean(process.env.GROQ_MODEL?.trim()),
+    groqClientCreated: Boolean(getGroqClient()),
+    groqModelLoaded: Boolean(getGroqModel()),
+    aiConfigured: Boolean(getGroqClient() && getGroqModel()),
   });
-
+});
   app.post('/api/shares', (req, res) => {
     const lesson = req.body?.lesson as LessonPlan | undefined;
     const visibility = req.body?.visibility;
