@@ -20,6 +20,11 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('HEADTTS_PORT must be an integer between 1 and 65535.');
 }
 
+// Tunable from .env so speed can be tested without editing code.
+const threads = Math.max(1, Math.floor(Number(process.env.HEADTTS_THREADS) || 1));
+const dtype = process.env.HEADTTS_DTYPE || 'q8'; // fp32, fp16, q8, q4, q4f16
+console.log(`HeadTTS settings: threads=${threads}, dtype=${dtype}`);
+
 await mkdir(voiceDirectory, { recursive: true });
 
 const config = {
@@ -33,10 +38,10 @@ const config = {
     corsOrigin: null,
   },
   tts: {
-    threads: 1,
+    threads,
     transformersModule: '@huggingface/transformers',
     model: 'onnx-community/Kokoro-82M-v1.0-ONNX-timestamped',
-    dtype: 'q8',
+    dtype,
     device: 'cpu',
     styleDim: 256,
     frameRate: 40,

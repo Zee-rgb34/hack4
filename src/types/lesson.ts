@@ -267,6 +267,7 @@ export interface LessonPlan {
   learningLevel: LearningLevel;
   learningObjective: string;
   overview: string;
+  openingHook?: string;
   accuracyNote?: string;
   uncertaintyNote?: string;
   source: 'ai' | 'sample';

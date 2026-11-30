@@ -32,15 +32,45 @@ const HEADTTS_VOICE_BASE_URL =
   'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/main/voices/';
 const ALLOWED_HEADTTS_VOICES = new Set(HEADTTS_VOICES.map(({ id }) => id));
 const MAX_NARRATION_LENGTH = 10_000;
-const speechAudioCache = new Map<
-  string,
-  { expiresAt: number; segment: { audio: string; words: string[]; wtimes: number[]; wdurations: number[] } }
->();
+// Switches for bisecting slowness. Set in .env.
+const FAST_FIRST_CHUNK = process.env.TTS_FAST_FIRST_CHUNK === '1'; // off by default: extra chunks add Kokoro overhead
+const PREFETCH_ENABLED = process.env.SPEECH_PREFETCH !== '0'; // set SPEECH_PREFETCH=0 to disable
+// TTS_ENGINE=groq uses Groq's hosted Orpheus voices (fast, paid per character). Default is local HeadTTS/Kokoro.
+const TTS_ENGINE: 'groq' | 'headtts' = process.env.TTS_ENGINE === 'groq' ? 'groq' : 'headtts';
+const GROQ_TTS_MODEL = process.env.GROQ_TTS_MODEL?.trim() || 'canopylabs/orpheus-v1-english';
+const GROQ_TTS_VOICE = process.env.GROQ_TTS_VOICE?.trim() || 'hannah';
+const GROQ_TTS_MAX_CHARS = 190; // Groq Orpheus input limit is 200 characters
+
+type Segment = { audio: string; words: string[]; wtimes: number[]; wdurations: number[] };
+
+const speechAudioCache = new Map<string, { expiresAt: number; segment: Segment }>();
+const speechInFlight = new Map<string, Promise<Segment>>();
+// Allow as many parallel HeadTTS jobs as there are HeadTTS worker threads (HEADTTS_THREADS in .env).
+const HEADTTS_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.HEADTTS_THREADS) || 1));
+let headttsActive = 0;
+const headttsWaiters: Array<() => void> = [];
+async function withHeadTTSSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (headttsActive >= HEADTTS_CONCURRENCY) {
+    await new Promise<void>((resolve) => headttsWaiters.push(resolve)); // slot is handed over
+  } else {
+    headttsActive += 1;
+  }
+  try {
+    return await task();
+  } finally {
+    const next = headttsWaiters.shift();
+    if (next) next();
+    else headttsActive -= 1;
+  }
+}
+
 const lessonGenerationCache = new Map<
   string,
   { expiresAt: number; lesson: LessonPlan; learnerInsight: LearnerInsight | null }
 >();
 const lessonGenerationInFlight = new Map<string, Promise<LessonPlan>>();
+const hookCache = new Map<string, { expiresAt: number; hook: string }>();
+const hookInFlight = new Map<string, Promise<string>>();
 
 interface SharedLessonRecord {
   id: string;
@@ -146,7 +176,154 @@ function splitNarrationForStreaming(text: string): string[] {
     }
   }
   if (chunk) chunks.push(chunk);
+
+  // Split the first chunk at its first sentence so playback can start sooner.
+  if (FAST_FIRST_CHUNK && chunks.length > 0) {
+    const first = chunks[0].match(/^[^.!?]+[.!?]+\s*/u)?.[0];
+    if (first && first.length < chunks[0].length) {
+      const rest = chunks[0].slice(first.length).trim();
+      chunks.splice(0, 1, first.trim(), ...(rest ? [rest] : []));
+    }
+  }
   return chunks;
+}
+
+function splitNarrationMax(text: string, max: number): string[] {
+  const sentences = text.trim().match(/[^.!?]+(?:[.!?]+|$)/gu) ?? [text.trim()];
+  const chunks: string[] = [];
+  let chunk = '';
+  const flush = () => {
+    if (chunk) chunks.push(chunk);
+    chunk = '';
+  };
+  for (const raw of sentences) {
+    const sentence = raw.trim();
+    if (!sentence) continue;
+    if (sentence.length > max) {
+      flush();
+      for (const word of sentence.split(/\s+/)) {
+        const next = chunk ? `${chunk} ${word}` : word;
+        if (next.length > max) {
+          flush();
+          chunk = word.slice(0, max);
+        } else {
+          chunk = next;
+        }
+      }
+      continue;
+    }
+    const candidate = chunk ? `${chunk} ${sentence}` : sentence;
+    if (candidate.length > max) {
+      flush();
+      chunk = sentence;
+    } else {
+      chunk = candidate;
+    }
+  }
+  flush();
+  return chunks;
+}
+
+function splitForEngine(text: string): string[] {
+  return TTS_ENGINE === 'groq'
+    ? splitNarrationMax(text, GROQ_TTS_MAX_CHARS)
+    : splitNarrationForHeadTTS(text);
+}
+
+/** Groq Orpheus synthesis. Runs in parallel (no CPU queue). Word timings are omitted; the client estimates them. */
+function synthesizeGroqChunk(input: string): Promise<Segment> {
+  const cacheKey = `groq:${GROQ_TTS_MODEL}:${GROQ_TTS_VOICE}:${input}`;
+  const cached = speechAudioCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.segment);
+  const existing = speechInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const job = (async (): Promise<Segment> => {
+    const client = getGroqClient();
+    if (!client) throw new Error('Groq is not configured. Set GROQ_API_KEY.');
+    const startedAt = Date.now();
+    const response = await client.audio.speech.create({
+      model: GROQ_TTS_MODEL,
+      voice: GROQ_TTS_VOICE,
+      input,
+      response_format: 'wav',
+    } as Parameters<typeof client.audio.speech.create>[0]);
+    const audio = Buffer.from(await response.arrayBuffer()).toString('base64');
+    console.log(`Groq TTS chunk (${input.length} chars) took ${Date.now() - startedAt}ms`);
+    const segment: Segment = { audio, words: [], wtimes: [], wdurations: [] };
+    speechAudioCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, segment });
+    return segment;
+  })();
+
+  speechInFlight.set(cacheKey, job);
+  const cleanup = () => {
+    if (speechInFlight.get(cacheKey) === job) speechInFlight.delete(cacheKey);
+  };
+  job.then(cleanup, cleanup);
+  return job;
+}
+
+/**
+ * Single shared HeadTTS queue. Runs one synthesis at a time (Kokoro is CPU-bound),
+ * de-duplicates identical in-flight requests, and caches results.
+ */
+function synthesizeChunk(input: string, voice: string): Promise<Segment> {
+  if (TTS_ENGINE === 'groq') return synthesizeGroqChunk(input);
+  const cacheKey = `${voice}:${input}`;
+  const cached = speechAudioCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.segment);
+  const existing = speechInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const job = withHeadTTSSlot(async (): Promise<Segment> => {
+      const startedAt = Date.now();
+      const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input,
+          voice,
+          language: 'en-us',
+          speed: 0.9,
+          audioEncoding: 'wav',
+        }),
+        signal: AbortSignal.timeout(180_000),
+      });
+      const result = (await response.json()) as Record<string, unknown>;
+      if (!response.ok || result.error || typeof result.audio !== 'string') {
+        throw new Error(
+          typeof result.error === 'string' ? result.error : `HeadTTS returned HTTP ${response.status}.`
+        );
+      }
+      const segment: Segment = {
+        audio: result.audio,
+        words: Array.isArray(result.words)
+          ? result.words.filter((w): w is string => typeof w === 'string')
+          : [],
+        wtimes: Array.isArray(result.wtimes)
+          ? result.wtimes.filter((n): n is number => typeof n === 'number')
+          : [],
+        wdurations: Array.isArray(result.wdurations)
+          ? result.wdurations.filter((n): n is number => typeof n === 'number')
+          : [],
+      };
+      console.log(`TTS chunk (${input.length} chars) took ${Date.now() - startedAt}ms`);
+      speechAudioCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, segment });
+      if (speechAudioCache.size > 500) {
+        const now = Date.now();
+        for (const [key, value] of speechAudioCache) {
+          if (value.expiresAt <= now) speechAudioCache.delete(key);
+        }
+      }
+      return segment;
+    });
+
+  speechInFlight.set(cacheKey, job);
+  const cleanup = () => {
+    if (speechInFlight.get(cacheKey) === job) speechInFlight.delete(cacheKey);
+  };
+  job.then(cleanup, cleanup);
+  return job;
 }
 
 async function ensureHeadTTSVoice(voice: string): Promise<void> {
@@ -247,6 +424,12 @@ function getGroqClient(): Groq | null {
 function getGroqModel(): string | null {
   const model = process.env.GROQ_MODEL?.trim();
   return model && model !== 'MY_GROQ_MODEL' ? model : null;
+}
+
+/** Small, fast model for the story hook. Falls back to the main model. */
+function getGroqHookModel(): string | null {
+  const model = process.env.GROQ_HOOK_MODEL?.trim();
+  return model || getGroqModel();
 }
 
 // ---------- Learning-Adjusted Years of School (CSV) ----------
@@ -468,7 +651,8 @@ CRITICAL EDUCATIONAL & RENDERING RULES:
 - Recap: End scenes or complete lessons with a concise factual takeaway; do not introduce unrelated facts.
 - Spread processFlow/networkCs/anatomyDiagram x,y coordinates well apart (x: 18..82, y: 24..76) so labels never overlap.
 - Use high-contrast colors on dark canvas (#38BDF8, #10B981, #F59E0B, #F43F5E, #A78BFA, #22D3EE).
-- Use exact interactiveParams keys supported by the renderer: temperatureK (particles), leftValue/rightValue (math objects), coeffA/coeffB/coeffC (math graph), paramA/paramB (math geometry), flowSpeed (process_flow), orbitalSpeed/axialTiltDeg (orbital_astronomy), voltage/resistance (circuit), amplitude/frequency (wave), speedMultiplier/decimalValue (network_cs), rateMultiplier (anatomy_diagram).`;
+- Use exact interactiveParams keys supported by the renderer: temperatureK (particles), leftValue/rightValue (math objects), coeffA/coeffB/coeffC (math graph), paramA/paramB (math geometry), flowSpeed (process_flow), orbitalSpeed/axialTiltDeg (orbital_astronomy), voltage/resistance (circuit), amplitude/frequency (wave), speedMultiplier/decimalValue (network_cs), rateMultiplier (anatomy_diagram).
+- SPEED: Keep output compact. The levelVariants for the student's selected learning level get the full-quality narration (2-3 sentences). The other two levels must still be accurate and different in depth, but keep their narration to 1-2 short sentences. Keep every scene's top-level "narration" under 55 words.`;
 
 function safeParseJson(rawText: string): { ok: true; data: unknown } | { ok: false } {
   const cleaned = rawText
@@ -572,15 +756,23 @@ function validateGroqLesson(
   return result;
 }
 
+const HOOK_ALREADY_TOLD_NOTE =
+  'A short story hook has ALREADY been presented to the student. Do NOT repeat or retell a story opening. Scene 1 must pick up directly by starting to answer the question the story raised.';
+
 async function generateLessonWithGroq(
   client: Groq,
   model: string,
   question: string,
   subjectHint?: string,
   learningLevel: LearningLevel = 'intermediate',
-  insight: LearnerInsight | null = null
+  insight: LearnerInsight | null = null,
+  hookTold = false
 ): Promise<LessonPlan> {
-  const levelGuide = [getLevelPedagogyInstruction(learningLevel), getLearnerInstruction(insight)]
+  const levelGuide = [
+    getLevelPedagogyInstruction(learningLevel),
+    getLearnerInstruction(insight),
+    hookTold ? HOOK_ALREADY_TOLD_NOTE : '',
+  ]
     .filter(Boolean)
     .join('\n\n');
   const prompt =
@@ -605,11 +797,13 @@ async function generateLessonWithGroq(
     client,
     model,
     SYSTEM_INSTRUCTION,
-    `${getLevelPedagogyInstruction(learningLevel)}
+    `${prompt}
 
-${getLearnerInstruction(insight)}
+The previous response did not pass validation: ${validationError}
+Previous response:
+${text}
 
-Produce valid, complete JSON matching the lesson schema for "${question}" at learningLevel "${learningLevel}". The lesson must contain exactly 3 scenes. Include accurate beginner, intermediate and advanced levelVariants for each scene. Previous attempt failed because: ${validationError}.`
+Repair the previous response so it satisfies every requirement in the original prompt and the JSON schema. Preserve the requested topic, selected subject, learning level, and learner context. Return only the complete corrected JSON object, with exactly 3 scenes and all required level variants.`
   );
   const repaired = safeParseJson(repairedText);
   if (!repaired.ok) {
@@ -620,6 +814,54 @@ Produce valid, complete JSON matching the lesson schema for "${question}" at lea
     throw new Error(`Groq could not construct a valid visual lesson: ${recheck.reason}`);
   }
   return recheck.lesson;
+}
+
+/** Short story hook set in the student's country. Fast model, small token budget. */
+async function generateHookWithGroq(
+  client: Groq,
+  model: string,
+  topic: string,
+  country: string,
+  region: string,
+  level: LearningLevel
+): Promise<string> {
+  const place = country
+    ? region
+      ? `${region}, ${country}`
+      : country
+    : region || 'a familiar everyday setting';
+  const countryContext = country
+    ? `The learner selected ${country} as their country${region ? ` and ${region} as their region or town` : ''}. Set the story in ${place} and use details that are accurate for this location.`
+    : `The learner did not select a country${region ? ` but provided ${region} as their region or town` : ''}. Do not invent a country or claim that a custom or place is local; use a broadly familiar everyday setting and avoid forced cultural references.`;
+  const response = await client.chat.completions.create({
+    model,
+    temperature: 0.8,
+    max_completion_tokens: 260,
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You are a warm, culturally attentive storyteller. Return ONLY the opening hook as spoken story text: no title, no markdown, no stage directions, no lesson explanation, and no quotation marks around the whole story.',
+      },
+      {
+        role: 'user',
+        content: `The student selected this country and location: ${countryContext}
+They want to learn about: "${topic}" at the ${level} learning level.
+
+Write an opening hook of 2-4 sentences (prefer 3), set in ${place}, that makes the student curious to continue.
+- Introduce one relatable character with a natural, culturally appropriate local name.
+- Put the character in a familiar everyday situation that connects naturally to the topic, across any school subject.
+- Introduce an interesting event, challenge, or unanswered problem; leave it unresolved so the learner wants to know what happens next.
+- Use simple, natural, conversational language appropriate to the ${level} level.
+- Keep cultural and local details accurate and respectful. Include them only when they genuinely fit; never stereotype or force local references.
+- Do NOT explain, define, teach, or reveal the answer to the topic. Generate only the opening hook, not any part of the lesson explanation.
+- Avoid generic openings such as "Today we are going to learn about...".`,
+      },
+    ],
+  });
+  const hook = response.choices[0]?.message?.content?.trim() ?? '';
+  if (!hook) throw new Error('Groq returned an empty hook response.');
+  return hook;
 }
 
 interface GroqFailure {
@@ -721,6 +963,22 @@ function getGroqFailure(
     code: 'GROQ_GENERATION_FAILED',
     error: `Groq could not generate a valid ${feature}. Please try again.`,
   };
+}
+
+/** Warm the TTS cache for every scene's narration (default voice) right after a lesson is generated. */
+async function prefetchLessonNarration(lesson: LessonPlan, voice: string = DEFAULT_HEADTTS_VOICE): Promise<void> {
+  try {
+    if (TTS_ENGINE === 'headtts' && !(await probeHeadTTSServer())) return;
+    if (TTS_ENGINE === 'headtts') await ensureHeadTTSVoice(voice);
+    for (const scene of lesson.scenes as Array<{ narration?: string }>) {
+      const text = scene.narration?.trim();
+      if (!text || text.length > MAX_NARRATION_LENGTH) continue;
+      await Promise.all(splitForEngine(text).map((chunk) => synthesizeChunk(chunk, voice)));
+    }
+    console.log('Lesson narration prefetched.');
+  } catch (error) {
+    console.warn('Lesson narration prefetch failed:', error instanceof Error ? error.message : error);
+  }
 }
 
 async function startServer() {
@@ -825,7 +1083,7 @@ async function startServer() {
   });
 
   app.get('/api/speech/status', async (_req, res) => {
-    const available = await probeHeadTTSServer();
+    const available = TTS_ENGINE === 'groq' ? Boolean(getGroqClient()) : await probeHeadTTSServer();
     res.status(available ? 200 : 503).json({
       available,
       engine: 'HeadTTS',
@@ -859,83 +1117,23 @@ async function startServer() {
     res.flushHeaders();
 
     try {
-      if (!(await probeHeadTTSServer())) {
+      if (TTS_ENGINE === 'headtts' && !(await probeHeadTTSServer())) {
         res.write(`event: error\ndata: ${JSON.stringify({ code: 'HEADTTS_UNAVAILABLE', error: 'The HeadTTS inference server is unavailable.' })}\n\n`);
         res.end();
         return;
       }
-      await ensureHeadTTSVoice(voice);
+      if (TTS_ENGINE === 'headtts') await ensureHeadTTSVoice(voice);
 
-      const chunks = splitNarrationForStreaming(text);
+      const chunks = TTS_ENGINE === 'groq' ? splitNarrationMax(text, GROQ_TTS_MAX_CHARS) : splitNarrationForStreaming(text);
+      if (TTS_ENGINE === 'groq') chunks.forEach((chunk) => void synthesizeChunk(chunk, voice).catch(() => undefined));
       console.log(`Starting streamed narration: ${chunks.length} chunk(s)`);
       for (let index = 0; index < chunks.length; index += 1) {
         if (req.destroyed) break;
         const input = chunks[index];
-        const cacheKey = `${voice}:${input}`;
-        const cached = speechAudioCache.get(cacheKey);
-        let segment:
-          | { audio: string; words: string[]; wtimes: number[]; wdurations: number[] }
-          | undefined;
-        if (cached && cached.expiresAt > Date.now()) {
-          segment = cached.segment;
-        } else {
-          const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              input,
-              voice,
-              language: 'en-us',
-              speed: 0.9,
-              audioEncoding: 'wav',
-            }),
-            signal: AbortSignal.timeout(180_000),
-          });
-          const result = (await response.json()) as {
-            audio?: unknown;
-            words?: unknown;
-            wtimes?: unknown;
-            wdurations?: unknown;
-            error?: unknown;
-          };
-          if (!response.ok || result.error || typeof result.audio !== 'string') {
-            throw new Error(
-              typeof result.error === 'string'
-                ? result.error
-                : `HeadTTS returned HTTP ${response.status}.`
-            );
-          }
-          segment = {
-            audio: result.audio,
-            words: Array.isArray(result.words)
-              ? result.words.filter((word): word is string => typeof word === 'string')
-              : [],
-            wtimes: Array.isArray(result.wtimes)
-              ? result.wtimes.filter((time): time is number => typeof time === 'number')
-              : [],
-            wdurations: Array.isArray(result.wdurations)
-              ? result.wdurations.filter((duration): duration is number => typeof duration === 'number')
-              : [],
-          };
-          console.log(`Streamed segment generated: ${segment.audio.length} base64 chars`);
-          speechAudioCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, segment });
-          if (speechAudioCache.size > 500) {
-            const now = Date.now();
-            for (const [key, value] of speechAudioCache) {
-              if (value.expiresAt <= now) speechAudioCache.delete(key);
-            }
-          }
-        }
-
-        if (segment) {
-          res.write(
-            `event: segment\ndata: ${JSON.stringify({
-              index,
-              text: input,
-              ...segment,
-            })}\n\n`
-          );
-        }
+        const segment = await synthesizeChunk(input, voice);
+        res.write(
+          `event: segment\ndata: ${JSON.stringify({ index, text: input, ...segment })}\n\n`
+        );
       }
       res.write(`event: done\ndata: ${JSON.stringify({ chunks: chunks.length })}\n\n`);
       res.end();
@@ -947,6 +1145,36 @@ async function startServer() {
         })}\n\n`
       );
       res.end();
+    }
+  });
+
+  // Warm the audio cache for upcoming scenes so they start instantly.
+  app.post('/api/speech/prefetch', async (req, res) => {
+    const texts: string[] = Array.isArray(req.body?.texts)
+      ? req.body.texts
+          .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
+          .map((t: string) => t.trim())
+          .filter((t: string) => t.length <= MAX_NARRATION_LENGTH)
+          .slice(0, 6)
+      : [];
+    const voice = typeof req.body?.voice === 'string' ? req.body.voice : DEFAULT_HEADTTS_VOICE;
+    if (!ALLOWED_HEADTTS_VOICES.has(voice)) {
+      res.status(400).json({ code: 'INVALID_VOICE', error: 'Choose a supported HeadTTS English voice.' });
+      return;
+    }
+    res.status(202).json({ queued: texts.length });
+    if (!PREFETCH_ENABLED) return;
+
+    try {
+      if (TTS_ENGINE === 'headtts' && !(await probeHeadTTSServer())) return;
+      if (TTS_ENGINE === 'headtts') await ensureHeadTTSVoice(voice);
+      for (const text of texts) {
+        // Scene order, one at a time, through the shared queue.
+        await Promise.all(splitForEngine(text).map((chunk) => synthesizeChunk(chunk, voice)));
+      }
+      console.log(`Speech prefetch complete for ${texts.length} narration(s).`);
+    } catch (error) {
+      console.warn('Speech prefetch failed:', error instanceof Error ? error.message : error);
     }
   });
 
@@ -1007,92 +1235,34 @@ async function startServer() {
     }
 
     try {
-      if (!(await probeHeadTTSServer())) {
+      if (TTS_ENGINE === 'headtts' && !(await probeHeadTTSServer())) {
         throw new SpeechServiceError(
           'HEADTTS_UNAVAILABLE',
           'The HeadTTS inference server is not responding. Check that the Node.js speech process is running.'
         );
       }
-      await ensureHeadTTSVoice(voice);
+      if (TTS_ENGINE === 'headtts') await ensureHeadTTSVoice(voice);
 
-      const segments: Array<{
-        audio: string;
-        words: string[];
-        wtimes: number[];
-        wdurations: number[];
-      }> = [];
-      for (const input of splitNarrationForHeadTTS(text)) {
-        const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            input,
-            voice,
-            language: 'en-us',
-            speed: 0.9,
-            audioEncoding: 'wav',
-          }),
-          signal: AbortSignal.timeout(180_000),
-        }).catch((error: unknown) => {
-          const timedOut =
-            error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
-          throw new SpeechServiceError(
-            timedOut ? 'HEADTTS_TIMEOUT' : 'HEADTTS_UNAVAILABLE',
-            timedOut
-              ? 'HeadTTS exceeded its 180-second generation limit. Check model readiness, inference-server logs and available CPU.'
-              : `Could not connect to the HeadTTS inference server: ${error instanceof Error ? error.message : String(error)}`
-          );
-        });
-
-        let result: {
-          audio?: unknown;
-          words?: unknown;
-          wtimes?: unknown;
-          wdurations?: unknown;
-          error?: unknown;
-        };
+      const segments: Segment[] = [];
+      const pending = splitForEngine(text).map((chunk) => synthesizeChunk(chunk, voice));
+      pending.forEach((task) => void task.catch(() => undefined));
+      for (const task of pending) {
         try {
-          result = (await response.json()) as typeof result;
-        } catch {
+          segments.push(await task);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const timedOut = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
           throw new SpeechServiceError(
-            'HEADTTS_INVALID_RESPONSE',
-            `HeadTTS returned an invalid response (HTTP ${response.status}).`
+            timedOut
+              ? 'HEADTTS_TIMEOUT'
+              : /voice/i.test(message)
+              ? 'HEADTTS_VOICE_FAILED'
+              : /model|download|network|fetch|transformers/i.test(message)
+              ? 'HEADTTS_MODEL_LOADING'
+              : 'HEADTTS_SYNTHESIS_FAILED',
+            message
           );
         }
-        if (!response.ok || result.error) {
-          const backendError =
-            typeof result.error === 'string'
-              ? result.error
-              : `HeadTTS returned HTTP ${response.status} while generating narration.`;
-          const code = /voice/i.test(backendError)
-            ? 'HEADTTS_VOICE_FAILED'
-            : /model|download|network|fetch|transformers/i.test(backendError)
-            ? 'HEADTTS_MODEL_LOADING'
-            : 'HEADTTS_SYNTHESIS_FAILED';
-          throw new SpeechServiceError(
-            code,
-            backendError
-          );
-        }
-        if (
-          typeof result.audio !== 'string' ||
-          !Array.isArray(result.words) ||
-          !Array.isArray(result.wtimes) ||
-          !Array.isArray(result.wdurations)
-        ) {
-          throw new SpeechServiceError(
-            'HEADTTS_INVALID_RESPONSE',
-            'HeadTTS returned audio without the expected word timing metadata.'
-          );
-        }
-        segments.push({
-          audio: result.audio,
-          words: result.words.filter((word): word is string => typeof word === 'string'),
-          wtimes: result.wtimes.filter((time): time is number => typeof time === 'number'),
-          wdurations: result.wdurations.filter(
-            (duration): duration is number => typeof duration === 'number'
-          ),
-        });
       }
 
       res.json({ engine: 'HeadTTS', segments });
@@ -1120,11 +1290,68 @@ async function startServer() {
     res.json({ countries });
   });
 
+  // Fast story hook, set in the student's country. Call this in parallel with /api/lessons/generate.
+  app.post('/api/lessons/hook', async (req, res) => {
+    const topic = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+    const country = typeof req.body?.country === 'string' ? req.body.country.trim().slice(0, 80) : '';
+    const region = typeof req.body?.region === 'string' ? req.body.region.trim().slice(0, 80) : '';
+    const level = normalizeLevel(req.body?.learningLevel);
+    if (topic.length < 3) {
+      res.status(400).json({ error: 'A topic is required.' });
+      return;
+    }
+
+    const key = [topic.replace(/\s+/g, ' ').toLowerCase(), country.toLowerCase(), region.toLowerCase(), level].join('|');
+    const hit = hookCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) {
+      res.json({ hook: hit.hook });
+      return;
+    }
+
+    const ai = getGroqClient();
+    const model = getGroqHookModel();
+    if (!ai || !model) {
+      res.status(503).json({
+        code: 'GROQ_CONFIG_MISSING',
+        error: 'Groq is not configured. Set GROQ_API_KEY and GROQ_MODEL in the server environment.',
+      });
+      return;
+    }
+
+    let hookPromise = hookInFlight.get(key);
+    if (!hookPromise) {
+      hookPromise = generateHookWithGroq(ai, model, topic, country, region, level);
+      hookInFlight.set(key, hookPromise);
+    }
+
+    try {
+      const startedAt = Date.now();
+      const hook = await hookPromise;
+      console.log(`Hook generated in ${Date.now() - startedAt}ms`);
+      hookCache.set(key, { expiresAt: Date.now() + 30 * 60 * 1000, hook });
+      if (hookCache.size > 300) {
+        const now = Date.now();
+        for (const [k, v] of hookCache) {
+          if (v.expiresAt <= now) hookCache.delete(k);
+        }
+      }
+      res.json({ hook });
+    } catch (err: unknown) {
+      const failure = getGroqFailure(err, 'lesson');
+      if (failure.retryAfter) res.setHeader('Retry-After', failure.retryAfter);
+      res.status(failure.status).json({ code: failure.code, error: failure.error });
+    } finally {
+      if (hookInFlight.get(key) === hookPromise) hookInFlight.delete(key);
+    }
+  });
+
   app.post('/api/lessons/generate', async (req, res) => {
     const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
     const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : 'Auto-detect';
     const learningLevel = normalizeLevel(req.body?.learningLevel);
     const insight = buildLearnerInsight(req.body?.country, req.body?.region);
+    // Send hookTold: true when the client presents the opening story before the lesson.
+    const hookTold = req.body?.hookTold === true;
 
     if (!question || question.length < 3) {
       res.status(400).json({ error: 'Please enter a clear educational question or topic.' });
@@ -1137,6 +1364,7 @@ async function startServer() {
       learningLevel,
       insight?.country ?? '',
       insight?.region ?? '',
+      hookTold ? 'hook' : 'nohook',
     ].join('|');
     const cachedLesson = lessonGenerationCache.get(cacheKey);
     if (cachedLesson && cachedLesson.expiresAt > Date.now()) {
@@ -1156,12 +1384,14 @@ async function startServer() {
 
     let lessonPromise = lessonGenerationInFlight.get(cacheKey);
     if (!lessonPromise) {
-      lessonPromise = generateLessonWithGroq(ai, model, question, subject, learningLevel, insight);
+      lessonPromise = generateLessonWithGroq(ai, model, question, subject, learningLevel, insight, hookTold);
       lessonGenerationInFlight.set(cacheKey, lessonPromise);
     }
 
     try {
+      const startedAt = Date.now();
       const lesson = await lessonPromise;
+      console.log(`Lesson generated in ${Date.now() - startedAt}ms`);
       lessonGenerationCache.set(cacheKey, {
         expiresAt: Date.now() + 30 * 60 * 1000,
         lesson,
@@ -1174,6 +1404,7 @@ async function startServer() {
         }
       }
       res.json({ lesson, learnerInsight: insight });
+      void prefetchLessonNarration(lesson);
     } catch (err: unknown) {
       const failure = getGroqFailure(err, 'lesson');
       if (failure.retryAfter) res.setHeader('Retry-After', failure.retryAfter);
@@ -1362,6 +1593,7 @@ Also decide if generating a dedicated visual animation for this follow-up questi
     setTimeout(() => {
       void (async () => {
         try {
+          if (TTS_ENGINE === 'groq') return;
           const readyDeadline = Date.now() + 60_000;
           while (!(await probeHeadTTSServer())) {
             if (Date.now() >= readyDeadline) {
@@ -1371,21 +1603,7 @@ Also decide if generating a dedicated visual animation for this follow-up questi
             await new Promise((resolve) => setTimeout(resolve, 1_000));
           }
           await ensureHeadTTSVoice(DEFAULT_HEADTTS_VOICE);
-          const response = await fetch(new URL('/v1/synthesize', HEADTTS_BASE_URL), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              input: 'Ready.',
-              voice: DEFAULT_HEADTTS_VOICE,
-              language: 'en-us',
-              speed: 0.9,
-              audioEncoding: 'wav',
-            }),
-            signal: AbortSignal.timeout(180_000),
-          });
-          if (!response.ok) {
-            throw new Error(`HeadTTS prewarm returned HTTP ${response.status}.`);
-          }
+          await synthesizeChunk('Ready.', DEFAULT_HEADTTS_VOICE);
           console.log('HeadTTS model and default voice prewarmed.');
         } catch (error) {
           console.warn(

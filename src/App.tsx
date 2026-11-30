@@ -33,6 +33,32 @@ const LOADING_MESSAGES = [
   'Composing animated visual scenes and interactive controls...',
 ];
 
+async function requestOpeningHook(
+  question: string,
+  country: string,
+  region: string,
+  learningLevel: LearningLevel
+): Promise<string> {
+  const response = await fetch('/api/lessons/hook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      country: country || undefined,
+      region: region || undefined,
+      learningLevel,
+    }),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || 'Could not create an opening story.');
+  }
+  if (typeof data.hook !== 'string' || !data.hook.trim()) {
+    throw new Error('The opening story response was empty.');
+  }
+  return data.hook.trim();
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [activeLesson, setActiveLesson] = useState<LessonPlan | null>(() => {
@@ -138,10 +164,24 @@ export default function App() {
         normalize(lesson.learnerContext?.region ?? '') === normalize(region.trim())
     );
     if (cachedLesson) {
+      generationInProgressRef.current = true;
+      setIsGenerating(true);
       setErrorMsg(null);
-      setActiveTab('home');
-      setActiveLesson(cachedLesson);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      try {
+        const openingHook =
+          cachedLesson.openingHook ??
+          (await requestOpeningHook(trimmed, typedCountry, region.trim(), lvl));
+        const lesson = { ...cachedLesson, openingHook };
+        setSavedLessons(saveLessonToHistory(lesson));
+        setActiveTab('home');
+        setActiveLesson(lesson);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch (err: unknown) {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not create an opening story.');
+      } finally {
+        generationInProgressRef.current = false;
+        setIsGenerating(false);
+      }
       return;
     }
 
@@ -150,17 +190,21 @@ export default function App() {
     setErrorMsg(null);
 
     try {
-      const res = await fetch('/api/lessons/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: trimmed,
-          subject: subj,
-          learningLevel: lvl,
-          country: typedCountry || undefined,
-          region: region.trim() || undefined,
+      const [openingHook, res] = await Promise.all([
+        requestOpeningHook(trimmed, typedCountry, region.trim(), lvl),
+        fetch('/api/lessons/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: trimmed,
+            subject: subj,
+            learningLevel: lvl,
+            country: typedCountry || undefined,
+            region: region.trim() || undefined,
+            hookTold: true,
+          }),
         }),
-      });
+      ]);
 
       const data = await res.json();
       if (!res.ok) {
@@ -173,7 +217,11 @@ export default function App() {
       }
 
       const learnerContext: LearnerContext | undefined = data.learnerInsight ?? undefined;
-      const lesson = learnerContext ? { ...check.lesson, learnerContext } : check.lesson;
+      const lesson = {
+        ...check.lesson,
+        openingHook,
+        ...(learnerContext ? { learnerContext } : {}),
+      };
       const updated = saveLessonToHistory(lesson);
       setSavedLessons(updated);
       setActiveLesson(lesson);
@@ -356,7 +404,7 @@ export default function App() {
             <span className="font-semibold text-slate-800">VisualLearn</span> · Don’t Just Read It.
             See It. Understand It.
           </div>
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap justify-center sm:justify-end items-center gap-x-5 gap-y-2">
             <button
               type="button"
               onClick={() => handleNavigate('home')}

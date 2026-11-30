@@ -449,6 +449,10 @@ export function validateAndNormalizeLesson(
       obj.overview,
       'Follow each animated scene to see how the parts of this system interact.'
     ),
+    openingHook:
+      typeof obj.openingHook === 'string' && obj.openingHook.trim()
+        ? obj.openingHook.trim()
+        : undefined,
     accuracyNote:
       typeof obj.accuracyNote === 'string' && obj.accuracyNote.trim()
         ? obj.accuracyNote.trim()

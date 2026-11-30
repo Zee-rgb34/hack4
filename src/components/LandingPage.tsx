@@ -328,17 +328,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <div className="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <span>{errorMsg}</span>
                     <div className="flex items-center gap-3">
-                      {/temporarily|rate limit|could not connect to Groq|did not match the required format/i.test(
-                        errorMsg
-                      ) && (
-                        <button
-                          type="button"
-                          onClick={() => onGenerate(question, subject, learningLevel)}
-                          className="font-semibold text-indigo-800 hover:underline whitespace-nowrap text-left cursor-pointer"
-                        >
-                          Try Again
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onGenerate(question, subject, learningLevel)}
+                        className="font-semibold text-indigo-800 hover:underline whitespace-nowrap text-left cursor-pointer"
+                      >
+                        Try Again
+                      </button>
                       <button
                         type="button"
                         onClick={onExploreSamples}

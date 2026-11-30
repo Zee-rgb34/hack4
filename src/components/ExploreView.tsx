@@ -89,7 +89,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
 
         <div className="space-y-1.5">
           <div className="text-xs font-semibold text-slate-600">Learning Level</div>
-          <div className="inline-flex bg-slate-100 p-1 rounded-xl" role="group" aria-label="Explore learning level">
+          <div className="flex flex-wrap bg-slate-100 p-1 rounded-xl" role="group" aria-label="Explore learning level">
             {LEARNING_LEVELS.map((lvl) => (
               <button
                 key={lvl.id}
@@ -110,7 +110,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       </div>
 
       {/* Filter Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-slate-100 rounded-xl w-fit">
+      <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-slate-100 rounded-xl w-fit max-w-full">
         {subjects.map((subj) => (
           <button
             key={subj}

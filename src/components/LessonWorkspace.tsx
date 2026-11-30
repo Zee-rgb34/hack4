@@ -608,9 +608,11 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
       if (!check.valid) {
         throw new Error(check.reason);
       }
-      const withContext = lesson.learnerContext
-        ? { ...check.lesson, learnerContext: lesson.learnerContext }
-        : check.lesson;
+      const withContext = {
+        ...check.lesson,
+        openingHook: lesson.openingHook,
+        ...(lesson.learnerContext ? { learnerContext: lesson.learnerContext } : {}),
+      };
       aiLevelCacheRef.current.set(cacheKey, withContext);
       setActiveLevel(nextLevel);
       onLessonUpdate?.(withContext);
@@ -862,6 +864,17 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      {lesson.openingHook && (
+        <section className="mb-6 rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 sm:p-5">
+          <p className="text-xs font-semibold uppercase tracking-wide text-indigo-800">
+            Opening story
+          </p>
+          <p className="mt-2 text-sm sm:text-base leading-relaxed text-slate-800">
+            {lesson.openingHook}
+          </p>
+        </section>
+      )}
+
       {/* Workspace Header */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-5 border-b border-slate-200">
         <div className="space-y-1.5">
@@ -884,7 +897,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{lesson.scenes.length} Scenes</span>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
+          <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight break-words">
             {lesson.title}
           </h1>
           <p className="text-sm text-slate-600 max-w-3xl">{lesson.learningObjective}</p>
@@ -1004,7 +1017,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                 </span>
               )}
             </div>
-            <h2 className="text-lg sm:text-xl font-bold text-slate-900">{currentScene.title}</h2>
+            <h2 className="text-lg sm:text-xl font-bold text-slate-900 break-words">{currentScene.title}</h2>
             <p className="text-sm text-slate-600 mt-1">{resolvedScene.shortExplanation}</p>
           </div>
 
@@ -1242,7 +1255,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
               </div>
 
               <div className="flex flex-col sm:items-end gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                   <label htmlFor="voice-select" className="text-xs text-slate-500 whitespace-nowrap">
                     Voice
                   </label>
@@ -1250,7 +1263,7 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
                     id="voice-select"
                     value={selectedVoiceId}
                     onChange={(e) => changeVoice(e.target.value)}
-                    className="max-w-[270px] truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-700 focus:outline-none"
+                    className="min-w-0 flex-1 sm:flex-none sm:max-w-[270px] truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-700 focus:outline-none"
                   >
                     {HEADTTS_VOICES.map((voice) => (
                       <option key={voice.id} value={voice.id}>
