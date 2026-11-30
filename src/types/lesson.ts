@@ -246,17 +246,12 @@ export interface VisualScene {
 export interface LearnerContext {
   country: string;
   region?: string;
-  lays: number; // Learning-Adjusted Years of School
-  year: number;
-  tier: 'very_large' | 'large' | 'moderate' | 'small';
-  tierLabel: string;
 }
 
 export interface CountryOption {
   name: string;
   code: string;
-  lays: number;
-  year: number;
+  defaultLevel: LearningLevel;
 }
 
 export interface LessonPlan {

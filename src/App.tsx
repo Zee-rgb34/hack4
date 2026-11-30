@@ -75,10 +75,14 @@ export default function App() {
 
   const [question, setQuestion] = useState('');
   const [subject, setSubject] = useState<SubjectCategory>('Auto-detect');
-  const [learningLevel, setLearningLevel] = useState<LearningLevel>('intermediate');
+  const [learningLevelOverride, setLearningLevelOverride] = useState<LearningLevel | null>(null);
   const [country, setCountry] = useState('');
   const [region, setRegion] = useState('');
   const [countries, setCountries] = useState<CountryOption[]>([]);
+  const countryDefaultLevel =
+    countries.find((option) => option.name.toLowerCase() === country.trim().toLowerCase())
+      ?.defaultLevel ?? 'intermediate';
+  const learningLevel = learningLevelOverride ?? countryDefaultLevel;
   const [isGenerating, setIsGenerating] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -93,6 +97,9 @@ export default function App() {
       .then((r) => r.json())
       .then((d) => setCountries(Array.isArray(d.countries) ? d.countries : []))
       .catch(() => setCountries([]));
+  };
+  const handleLearningLevelChange = (level: LearningLevel) => {
+    setLearningLevelOverride(level);
   };
 
   useEffect(() => {
@@ -345,7 +352,7 @@ export default function App() {
             onBack={() => setActiveLesson(null)}
             onVisualizeQuestion={handleVisualizeFollowUp}
             onLessonUpdate={(updated) => {
-              setLearningLevel(updated.learningLevel);
+              setLearningLevelOverride(updated.learningLevel);
               setActiveLesson(updated);
             }}
           />
@@ -359,7 +366,7 @@ export default function App() {
             questionInputRef={questionInputRef}
             onQuestionChange={setQuestion}
             onSubjectChange={setSubject}
-            onLearningLevelChange={setLearningLevel}
+            onLearningLevelChange={handleLearningLevelChange}
             country={country}
             region={region}
             countries={countries}
@@ -373,12 +380,12 @@ export default function App() {
         ) : activeTab === 'explore' ? (
           <ExploreView
             learningLevel={learningLevel}
-            onLearningLevelChange={setLearningLevel}
+            onLearningLevelChange={handleLearningLevelChange}
             onOpenSample={handleOpenSample}
             onAskTopic={(q, subj, lvl) => {
               setQuestion(q);
               setSubject(subj);
-              setLearningLevel(lvl);
+              handleLearningLevelChange(lvl);
               setActiveTab('home');
               handleGenerate(q, subj, lvl);
             }}

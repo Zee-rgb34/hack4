@@ -203,30 +203,29 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   />
                 </div>
 
-                {/* Where the student learns (drives the learning-data adjustment) */}
+                {/* Country selection supplies a language default and local examples. */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label
                       htmlFor="country-input"
                       className="block text-xs font-semibold text-slate-600 mb-1.5"
                     >
-                      Your country
+                    Your country
                     </label>
-                    <input
+                    <select
                       id="country-input"
-                      list="country-options"
                       value={country}
                       onFocus={onCountryFocus}
                       onChange={(e) => onCountryChange(e.target.value)}
-                      autoComplete="off"
-                      placeholder="Start typing, e.g. Malawi"
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-indigo-700 focus:outline-none"
-                    />
-                    <datalist id="country-options">
-                      {countries.map((c) => (
-                        <option key={c.code} value={c.name} />
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:bg-white focus:border-indigo-700 focus:outline-none"
+                    >
+                      <option value="">Choose a country (optional)</option>
+                      {countries.map((option) => (
+                        <option key={option.code} value={option.name}>
+                          {option.name}
+                        </option>
                       ))}
-                    </datalist>
+                    </select>
                   </div>
                   <div>
                     <label
@@ -246,8 +245,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </div>
                 </div>
                 <p className="text-[11px] text-slate-500 leading-snug -mt-2">
-                  Optional. Your country helps us match the language and examples to how students
-                  learn where you live.
+                  Your country can suggest a starting explanation style and relevant local examples.
+                  You can always choose a different learning level below.
                 </p>
 
                 {/* Learning Level Selector */}

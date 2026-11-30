@@ -436,9 +436,7 @@ function getGroqHookModel(): string | null {
 interface CountryLearning {
   name: string;
   code: string;
-  year: number;
   lays: number;
-  trend?: number; // change since 2017, if available
 }
 
 type LearningGapTier = 'very_large' | 'large' | 'moderate' | 'small';
@@ -448,7 +446,6 @@ function loadLearningData(): Map<string, CountryLearning> {
   try {
     const csvPath = path.join(__dirname, 'data', 'learning_adjusted_years.csv');
     const lines = fs.readFileSync(csvPath, 'utf8').split(/\r?\n/).slice(1);
-    const byCountry = new Map<string, { code: string; years: Map<number, number> }>();
     for (const line of lines) {
       if (!line.trim()) continue;
       const parts = line.split(',');
@@ -457,21 +454,11 @@ function loadLearningData(): Map<string, CountryLearning> {
       const code = (parts[parts.length - 3] ?? '').trim();
       const name = parts.slice(0, parts.length - 3).join(',').replace(/^"|"$/g, '').trim();
       // Rows without a country code are regions or income groups: skip them.
-      if (!name || !code || Number.isNaN(value) || Number.isNaN(year)) continue;
-      const entry = byCountry.get(name) ?? { code, years: new Map<number, number>() };
-      entry.years.set(year, value);
-      byCountry.set(name, entry);
-    }
-    for (const [name, { code, years }] of byCountry) {
-      const latestYear = Math.max(...years.keys());
-      const lays = years.get(latestYear)!;
-      const old = years.get(2017);
+      if (!name || !code || year !== 2020 || Number.isNaN(value)) continue;
       result.set(name.toLowerCase(), {
         name,
         code,
-        year: latestYear,
-        lays: Math.round(lays * 10) / 10,
-        trend: old !== undefined && latestYear > 2017 ? Math.round((lays - old) * 10) / 10 : undefined,
+        lays: value,
       });
     }
   } catch (err) {
@@ -489,22 +476,22 @@ function getTier(lays: number): LearningGapTier {
   return 'small';
 }
 
-const TIER_LABELS: Record<LearningGapTier, string> = {
-  very_large: 'very large learning gap',
-  large: 'large learning gap',
-  moderate: 'moderate learning gap',
-  small: 'small learning gap',
+const DEFAULT_LEVELS: Record<LearningGapTier, LearningLevel> = {
+  very_large: 'beginner',
+  large: 'beginner',
+  moderate: 'intermediate',
+  small: 'advanced',
 };
 
-const TIER_STYLE: Record<LearningGapTier, string> = {
+const TIER_LANGUAGE: Record<LearningGapTier, string> = {
   very_large:
-    'Use very short sentences and only common everyday words. Teach one idea at a time. Use objects and situations found in a village or small town. Do not assume the student has a textbook, internet or a lab. Repeat the key idea twice in different words.',
+    'Use very short sentences and very simple, common words. Explain one idea at a time. Include several short, accurate examples drawn from everyday life in the selected place.',
   large:
-    'Use short sentences and simple words. Explain any new word immediately. Use local, everyday examples and a clear step-by-step order.',
+    'Use short sentences and simple words. Explain new terms immediately. Include a relevant, accurate everyday example from the selected place.',
   moderate:
-    'Use clear, simple English and include one slightly challenging idea, explained carefully.',
+    'Use normal-length sentences and clear words. Explain unfamiliar terms and use a relevant local example when it helps.',
   small:
-    'Use clear English with a little more depth, and add one stretch idea to keep the student curious.',
+    'Use normal sentences and clear, richer vocabulary. Explain specialized terms where needed.',
 };
 
 function findCountryLearning(name: unknown): CountryLearning | null {
@@ -515,10 +502,16 @@ function findCountryLearning(name: unknown): CountryLearning | null {
 interface LearnerInsight {
   country: string;
   region?: string;
-  lays: number;
-  year: number;
   tier: LearningGapTier;
-  tierLabel: string;
+}
+
+interface PublicLearnerContext {
+  country: string;
+  region?: string;
+}
+
+function getDefaultLearningLevel(tier: LearningGapTier): LearningLevel {
+  return DEFAULT_LEVELS[tier];
 }
 
 function buildLearnerInsight(country: unknown, region: unknown): LearnerInsight | null {
@@ -529,23 +522,42 @@ function buildLearnerInsight(country: unknown, region: unknown): LearnerInsight 
   return {
     country: found.name,
     region: cleanRegion || undefined,
-    lays: found.lays,
-    year: found.year,
     tier,
-    tierLabel: TIER_LABELS[tier],
   };
 }
 
-function getLearnerInstruction(insight: LearnerInsight | null): string {
-  if (!insight) return '';
-  const place = insight.region ? `${insight.region}, ${insight.country}` : insight.country;
-  return `LEARNER CONTEXT (from national learning data):
-- The student studies in ${place}. In ${insight.country}, school years are worth about ${insight.lays} years of real learning (Learning-Adjusted Years of School, ${insight.year}), which is a ${insight.tierLabel}.
-- LANGUAGE ADJUSTMENT: ${TIER_STYLE[insight.tier]}
-- Use examples, foods, places, animals, farming and everyday situations familiar in ${place}. Never stereotype.
-- Where it fits naturally, include one idea about reusing, sharing or not wasting materials (supports SDG 12), without preaching.
-- This adjusts the LANGUAGE and EXAMPLES only. The facts must stay fully accurate.`;
+function getPublicLearnerContext(insight: LearnerInsight | null): PublicLearnerContext | null {
+  if (!insight) return null;
+  return { country: insight.country, region: insight.region };
 }
+
+function getLearnerInstruction(
+  insight: LearnerInsight | null,
+  learningLevel: LearningLevel
+): string {
+  if (!insight) return '';
+
+  const place = insight.region
+    ? `${insight.region}, ${insight.country}`
+    : insight.country;
+
+  const countryLanguageStyle =
+    learningLevel === getDefaultLearningLevel(insight.tier)
+      ? TIER_LANGUAGE[insight.tier]
+      : '';
+
+  const languageGuidance = countryLanguageStyle
+    ? `Language guidance: ${countryLanguageStyle}`
+    : "The student's selected learning level overrides the country-based language default.";
+
+  return `LEARNER CONTEXT:
+- The student selected ${place}. ${languageGuidance}
+- Use accurate examples from everyday life in ${place} when it genuinely helps explain the requested topic. Never stereotype or infer facts from the learner's location.
+- Where it fits naturally, include one idea about reusing, sharing or not wasting materials (supports SDG 12), without preaching.
+- Country context and learning data may affect language only; they must never change the lesson's facts. Never mention scores, tiers, or learning data in student-facing lesson content.`;
+}
+
+
 
 const SYSTEM_INSTRUCTION = `You are VisualLearn's master educational choreographer.
 Your job is to understand any educational question or classroom topic from ANY subject (Mathematics, Physics, Chemistry, Biology, Geography, History, Computer Studies, Economics, Agriculture, Environmental Science, General Science, Literature, etc.) and return a valid JSON object representing a 3 to 4 scene animated visual lesson.
@@ -637,7 +649,8 @@ OUTPUT JSON SCHEMA (return ONLY valid JSON matching this exact structure):
 }
 
 CRITICAL EDUCATIONAL & RENDERING RULES:
-- Accuracy First: Never invent historical facts, fake equations, or misleading physics.
+- Accuracy First: Never invent historical facts, fake equations, or misleading physics. Every level variant must preserve the same factual claims, values, mechanisms, and qualifications; simplify wording, not the underlying facts.
+- Never let country data change which facts are taught. Never mention learning scores, tiers, or learning data in student-facing lesson content.
 - Teaching Style: Make the tutor sound like an engaging, knowledgeable human teacher, not a textbook or news presenter.
 - Narration Structure: Where it naturally fits, use a short hook, role-play or dialogue only if useful, zoom-in explanation, guided visual demonstration, and a concise recap. Do not force dialogue or storytelling into mathematical, technical or theoretical topics.
 - African Context: Use familiar African settings, characters or everyday examples only when they genuinely improve understanding. Never stereotype or force them into every lesson.
@@ -770,7 +783,7 @@ async function generateLessonWithGroq(
 ): Promise<LessonPlan> {
   const levelGuide = [
     getLevelPedagogyInstruction(learningLevel),
-    getLearnerInstruction(insight),
+    getLearnerInstruction(insight, learningLevel),
     hookTold ? HOOK_ALREADY_TOLD_NOTE : '',
   ]
     .filter(Boolean)
@@ -1288,7 +1301,11 @@ async function createServerApp() {
 
   app.get('/api/countries', (_req, res) => {
     const countries = [...LEARNING_DATA.values()]
-      .map(({ name, code, lays, year }) => ({ name, code, lays, year }))
+      .map(({ name, code, lays }) => ({
+        name,
+        code,
+        defaultLevel: getDefaultLearningLevel(getTier(lays)),
+      }))
       .sort((a, b) => a.name.localeCompare(b.name));
     res.json({ countries });
   });
@@ -1371,7 +1388,10 @@ async function createServerApp() {
     ].join('|');
     const cachedLesson = lessonGenerationCache.get(cacheKey);
     if (cachedLesson && cachedLesson.expiresAt > Date.now()) {
-      res.json({ lesson: cachedLesson.lesson, learnerInsight: cachedLesson.learnerInsight });
+      res.json({
+        lesson: cachedLesson.lesson,
+        learnerInsight: getPublicLearnerContext(cachedLesson.learnerInsight),
+      });
       return;
     }
 
@@ -1406,7 +1426,7 @@ async function createServerApp() {
           if (value.expiresAt <= now) lessonGenerationCache.delete(key);
         }
       }
-      res.json({ lesson, learnerInsight: insight });
+      res.json({ lesson, learnerInsight: getPublicLearnerContext(insight) });
       void prefetchLessonNarration(lesson);
     } catch (err: unknown) {
       const failure = getGroqFailure(err, 'lesson');
@@ -1450,7 +1470,7 @@ async function createServerApp() {
 
       const prompt = `Lesson: ${lessonTitle ?? 'General Concept'} (${subject ?? 'Education'})
 ${getLevelPedagogyInstruction(learningLevel)}
-${getLearnerInstruction(followUpInsight)}
+${getLearnerInstruction(followUpInsight, learningLevel)}
 Active Scene: ${currentScene?.title ?? 'Overview'}
 Scene Explanation: ${currentScene?.narration ?? ''}
 Recent Discussion:

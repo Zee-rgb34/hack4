@@ -902,31 +902,14 @@ export const LessonWorkspace: React.FC<LessonWorkspaceProps> = ({
           </h1>
           <p className="text-sm text-slate-600 max-w-3xl">{lesson.learningObjective}</p>
           {lesson.learnerContext && (
-            <div className="max-w-3xl rounded-lg border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-950 space-y-1.5">
-              <p className="leading-snug">
-                <span className="font-semibold">
-                  {lesson.learnerContext.region
-                    ? `${lesson.learnerContext.region}, ${lesson.learnerContext.country}`
-                    : lesson.learnerContext.country}
-                  :
-                </span>{' '}
-                school years are worth about{' '}
-                <span className="font-semibold tabular-nums">
-                  {lesson.learnerContext.lays.toFixed(1)} years
-                </span>{' '}
-                of real learning ({lesson.learnerContext.year}). This lesson is adjusted for a{' '}
-                {lesson.learnerContext.tierLabel}.
-              </p>
-              <div
-                className="h-1.5 rounded-full bg-teal-100 overflow-hidden"
-                role="img"
-                aria-label={`${lesson.learnerContext.lays.toFixed(1)} of 14 learning-adjusted years`}
-              >
-                <div
-                  className="h-full bg-teal-600"
-                  style={{ width: `${Math.min(100, (lesson.learnerContext.lays / 14) * 100)}%` }}
-                />
-              </div>
+            <div className="max-w-3xl rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+              Everyday examples are tailored for{' '}
+              <span className="font-semibold">
+                {lesson.learnerContext.region
+                  ? `${lesson.learnerContext.region}, ${lesson.learnerContext.country}`
+                  : lesson.learnerContext.country}
+              </span>
+              .
             </div>
           )}
         </div>
