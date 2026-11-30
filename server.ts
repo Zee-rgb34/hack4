@@ -289,12 +289,29 @@ function synthesizeChunk(input: string, voice: string): Promise<Segment> {
         }),
         signal: AbortSignal.timeout(180_000),
       });
-      const result = (await response.json()) as Record<string, unknown>;
-      if (!response.ok || result.error || typeof result.audio !== 'string') {
-        throw new Error(
-          typeof result.error === 'string' ? result.error : `HeadTTS returned HTTP ${response.status}.`
-        );
-      }
+      const responseText = await response.text();
+
+let result: Record<string, unknown>;
+
+try {
+  result = JSON.parse(responseText) as Record<string, unknown>;
+} catch {
+  throw new Error(
+    `HeadTTS returned a non-JSON response (HTTP ${response.status}): ${responseText.slice(0, 300)}`
+  );
+}
+
+if (
+  !response.ok ||
+  result.error ||
+  typeof result.audio !== 'string'
+) {
+  throw new Error(
+    typeof result.error === 'string'
+      ? result.error
+      : `HeadTTS returned HTTP ${response.status}.`
+  );
+}
       const segment: Segment = {
         audio: result.audio,
         words: Array.isArray(result.words)
@@ -771,7 +788,6 @@ function validateGroqLesson(
 
 const HOOK_ALREADY_TOLD_NOTE =
   'A short story hook has ALREADY been presented to the student. Do NOT repeat or retell a story opening. Scene 1 must pick up directly by starting to answer the question the story raised.';
-
 async function generateLessonWithGroq(
   client: Groq,
   model: string,
@@ -788,47 +804,112 @@ async function generateLessonWithGroq(
   ]
     .filter(Boolean)
     .join('\n\n');
+
   const prompt =
     subjectHint && subjectHint !== 'Auto-detect'
       ? `Subject hint: ${subjectHint}\n${levelGuide}\nStudent question: "${question}"\n\nAnswer this exact question directly. Keep the lesson focused on the specific topic, entities, and cause or process the student asked about; do not substitute a merely related topic. Make the title and first scene clearly answer the question. Design exactly 3 scenes for an animated visual lesson matching this exact learning level.`
       : `${levelGuide}\nStudent question: "${question}"\n\nDetect the subject automatically and answer this exact question directly. Keep the lesson focused on the specific topic, entities, and cause or process the student asked about; do not substitute a merely related topic. Make the title and first scene clearly answer the question. Design exactly 3 scenes for an animated visual lesson matching this exact learning level.`;
 
-  const text = await generateGroqJson(client, model, SYSTEM_INSTRUCTION, prompt);
+  const text = await generateGroqJson(
+    client,
+    model,
+    SYSTEM_INSTRUCTION,
+    prompt
+  );
+
   if (!text) {
     throw new Error('Groq returned an empty lesson response.');
   }
 
   let validationError = 'Malformed JSON output';
   const parsed = safeParseJson(text);
+
   if (parsed.ok) {
-    const check = validateGroqLesson(parsed.data, question, learningLevel);
-    if (check.valid) return check.lesson;
+    const check = validateGroqLesson(
+      parsed.data,
+      question,
+      learningLevel
+    );
+
+    if (check.valid) {
+      return check.lesson;
+    }
+
     validationError = check.reason;
+
+    console.error(
+      '[Groq] Initial lesson validation failed:',
+      validationError
+    );
+  } else {
+    console.error(
+      '[Groq] Initial response contained invalid JSON.'
+    );
   }
 
+  // Ask Groq to repair the rejected response.
   const repairedText = await generateGroqJson(
     client,
     model,
     SYSTEM_INSTRUCTION,
     `${prompt}
 
-The previous response did not pass validation: ${validationError}
+The previous response did not pass validation.
+Validation error: ${validationError}
+
 Previous response:
 ${text}
 
-Repair the previous response so it satisfies every requirement in the original prompt and the JSON schema. Preserve the requested topic, selected subject, learning level, and learner context. Return only the complete corrected JSON object, with exactly 3 scenes and all required level variants.`
+Repair the previous response so it satisfies every requirement in the original prompt and JSON schema.
+
+Important:
+- Preserve the requested topic and subject.
+- Preserve the selected learning level.
+- Include all required fields.
+- Include all three learning-level variants for every scene.
+- Return exactly 3 scenes.
+- Return one complete valid JSON object only.
+- Do not include Markdown fences or explanations.`
   );
+
+  if (!repairedText) {
+    console.error('[Groq] Repair attempt returned an empty response.');
+    throw new Error('Groq returned an empty repaired lesson response.');
+  }
+
   const repaired = safeParseJson(repairedText);
+
   if (!repaired.ok) {
-    throw new Error('Groq response could not be parsed as valid lesson JSON.');
+    console.error(
+      '[Groq] Repaired response contained invalid JSON.'
+    );
+
+    throw new Error(
+      'Groq response could not be parsed as valid lesson JSON.'
+    );
   }
-  const recheck = validateGroqLesson(repaired.data, question, learningLevel);
+
+  const recheck = validateGroqLesson(
+    repaired.data,
+    question,
+    learningLevel
+  );
+
   if (!recheck.valid) {
-    throw new Error(`Groq could not construct a valid visual lesson: ${recheck.reason}`);
+    console.error(
+      '[Groq] Repaired lesson validation failed:',
+      recheck.reason
+    );
+
+    throw new Error(
+      `Groq could not construct a valid visual lesson: ${recheck.reason}`
+    );
   }
+
+  console.info('[Groq] Lesson generated and validated successfully.');
+
   return recheck.lesson;
 }
-
 /** Short story hook set in the student's country. Fast model, small token budget. */
 async function generateHookWithGroq(
   client: Groq,
@@ -872,9 +953,26 @@ Write an opening hook of 2-4 sentences (prefer 3), set in ${place}, that makes t
       },
     ],
   });
-  const hook = response.choices[0]?.message?.content?.trim() ?? '';
-  if (!hook) throw new Error('Groq returned an empty hook response.');
-  return hook;
+  const choice = response.choices[0];
+const rawContent = choice?.message?.content;
+
+console.warn('[HOOK] Groq response diagnostics:', {
+  model: response.model,
+  finishReason: choice?.finish_reason,
+  contentType: typeof rawContent,
+  contentLength: typeof rawContent === 'string' ? rawContent.length : null,
+  usage: response.usage,
+});
+
+const hook = typeof rawContent === 'string' ? rawContent.trim() : '';
+
+if (!hook) {
+  throw new Error(
+    `Groq returned an empty hook response. Finish reason: ${choice?.finish_reason ?? 'unknown'}`
+  );
+}
+
+return hook;
 }
 
 interface GroqFailure {
